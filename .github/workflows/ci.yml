@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile check all Python modules
+        run: python3 -m py_compile server.py work_acp.py work_bridge.py local_mcp_bridge.py tests/test_core.py
+      - name: Run unit & hygiene guard tests
+        run: python3 -m unittest discover -s tests -v

@@ -1,0 +1,26 @@
+agy.example.com {
+	# 可选：若启用了第二独立沙箱节点（8921），取消下方注释
+	# handle_path /node2/* {
+	# 	reverse_proxy 127.0.0.1:8921 {
+	# 		flush_interval -1
+	# 		transport http {
+	# 			read_timeout 620s
+	# 			write_timeout 620s
+	# 		}
+	# 	}
+	# }
+
+	handle {
+		reverse_proxy 127.0.0.1:8920 {
+			flush_interval -1
+			transport http {
+				read_timeout 620s
+				write_timeout 620s
+			}
+		}
+	}
+
+	header {
+		-Server
+	}
+}

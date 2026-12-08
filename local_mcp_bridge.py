@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Stdio MCP server registered with the official Antigravity CLI (`agy mcp add workpc`).
+
+Forwards local workspace tool calls over loopback (127.0.0.1:8920) to the co-located
+agy-mcp server, which relays them to the user's connected work PC running work_bridge.py.
+Zero third-party dependencies (Python 3.12 standard library only).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from typing import Any
+
+BRIDGE_BASE = os.environ.get("AGY_LOCAL_BRIDGE_URL", "http://127.0.0.1:8920").rstrip("/")
+
+TOOLS_SPEC = [
+    {
+        "name": "workpc_status",
+        "description": "Check whether the user's local work PC bridge is online, its OS, allowed project root directory, and whether shell command execution is enabled.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "workpc_list_dir",
+        "description": "List files and subdirectories inside the user's local work PC project root.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "default": ".", "description": "Relative path inside project root."},
+                "depth": {"type": "integer", "default": 2, "minimum": 1, "maximum": 5, "description": "Directory traversal depth."},
+                "max_entries": {"type": "integer", "default": 200, "minimum": 10, "maximum": 500},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "workpc_find_files",
+        "description": "Find files matching a glob pattern or filename substring inside the user's local work PC project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "default": "*", "description": "Glob pattern (e.g. '*.py', '*Service*.java') or filename substring."},
+                "path": {"type": "string", "default": ".", "description": "Relative subdirectory to search."},
+                "max_results": {"type": "integer", "default": 100, "minimum": 1, "maximum": 300},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "workpc_grep",
+        "description": "Search text or regular expression across files inside the user's local work PC project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Text or regex pattern to search."},
+                "path": {"type": "string", "default": ".", "description": "Relative file or directory inside project root."},
+                "regex": {"type": "boolean", "default": False, "description": "Interpret pattern as regex."},
+                "case_sensitive": {"type": "boolean", "default": False},
+                "glob": {"type": "string", "default": "", "description": "Optional filename glob filter (e.g. '*.ts', '*.java')."},
+                "max_results": {"type": "integer", "default": 80, "minimum": 1, "maximum": 200},
+            },
+            "required": ["pattern"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "workpc_read_file",
+        "description": "Read a text file from the user's local work PC project with line numbers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative path inside project root."},
+                "start_line": {"type": "integer", "default": 1, "minimum": 1},
+                "end_line": {"type": "integer", "default": 300, "minimum": 1},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "workpc_edit_file",
+        "description": "Edit an existing file in the user's local work PC project by exact string replacement. By default fails if target matches 0 or multiple times unless replace_all=true.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative path inside project root."},
+                "target": {"type": "string", "description": "Exact existing text block to replace."},
+                "replacement": {"type": "string", "description": "Replacement text block."},
+                "replace_all": {"type": "boolean", "default": False},
+            },
+            "required": ["path", "target", "replacement"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "workpc_write_file",
+        "description": "Create, overwrite, or append to a file inside the user's local work PC project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative path inside project root."},
+                "content": {"type": "string", "description": "Full text content to write."},
+                "overwrite": {"type": "boolean", "default": True},
+                "append": {"type": "boolean", "default": False},
+            },
+            "required": ["path", "content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "workpc_run_command",
+        "description": "Run a shell command inside the user's local work PC project directory (for builds, tests, git status/diff, linters, etc.).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Shell command to execute."},
+                "cwd": {"type": "string", "default": ".", "description": "Relative working directory inside project root."},
+                "timeout_sec": {"type": "integer", "default": 60, "minimum": 5, "maximum": 300},
+            },
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def call_local_status() -> tuple[bool, str]:
+    try:
+        with urllib.request.urlopen(f"{BRIDGE_BASE}/api/bridge/status", timeout=10) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        if not d.get("online"):
+            return True, "工作电脑桥接当前未在线（请先在工作电脑运行 work_bridge.py）。"
+        return (
+            True,
+            json.dumps(
+                {
+                    "online": True,
+                    "hostname": d.get("hostname"),
+                    "os": d.get("os"),
+                    "project_root": d.get("root"),
+                    "shell_exec_enabled": d.get("allow_exec"),
+                    "last_seen_ago_sec": d.get("last_seen_ago"),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
+    except Exception as exc:
+        return False, f"查询本地桥接状态失败：{type(exc).__name__}: {exc}"
+
+
+def call_local_bridge(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
+    if tool == "workpc_status":
+        return call_local_status()
+    timeout_s = 120.0
+    if tool == "workpc_run_command":
+        try:
+            timeout_s = min(310.0, max(15.0, float(args.get("timeout_sec", 60)) + 15.0))
+        except (TypeError, ValueError):
+            timeout_s = 90.0
+    payload = json.dumps({"tool": tool, "args": args, "timeout": timeout_s}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        f"{BRIDGE_BASE}/api/bridge/call",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s + 10.0) as r:
+            res = json.loads(r.read().decode("utf-8"))
+        return bool(res.get("ok")), str(res.get("output", ""))
+    except urllib.error.HTTPError as e:
+        return False, f"桥接网关返回 HTTP {e.code}"
+    except Exception as exc:
+        return False, f"调用本地桥接失败：{type(exc).__name__}: {exc}"
+
+
+def send(obj: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(req, dict):
+            continue
+        if "id" not in req:
+            continue
+
+        req_id = req.get("id")
+        method = req.get("method")
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+
+        if method == "initialize":
+            ver = params.get("protocolVersion")
+            proto = ver if isinstance(ver, str) and ver.strip() else "2024-11-05"
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": proto,
+                        "capabilities": {"tools": {"listChanged": False}},
+                        "serverInfo": {"name": "workpc-bridge", "version": "1.0.0"},
+                    },
+                }
+            )
+        elif method == "ping":
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_SPEC}})
+        elif method in ("resources/list", "prompts/list"):
+            key = "resources" if method.startswith("resources") else "prompts"
+            send({"jsonrpc": "2.0", "id": req_id, "result": {key: []}})
+        elif method == "tools/call":
+            tname = str(params.get("name") or "")
+            targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            ok, text = call_local_bridge(tname, targs)
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": text}],
+                        "isError": not ok,
+                    },
+                }
+            )
+        else:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+            )
+
+
+if __name__ == "__main__":
+    main()

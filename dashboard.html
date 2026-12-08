@@ -1,0 +1,1275 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Antigravity 远程子代理 · 实时进度</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-subtle: #f1f3f6;
+      --border: #e2e6ec;
+      --text: #14181f;
+      --text-secondary: #5c6675;
+      --text-muted: #8b95a5;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.10);
+      --slot-primary: #0d9488;
+      --slot-primary-soft: rgba(13, 148, 136, 0.11);
+      --slot-secondary: #2563eb;
+      --slot-secondary-soft: rgba(37, 99, 235, 0.10);
+      --ok: #16a34a;
+      --ok-soft: rgba(22, 163, 74, 0.12);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --err: #dc2626;
+      --err-soft: rgba(220, 38, 38, 0.12);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+      --radius: 12px;
+      --shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 4px 14px rgba(16, 24, 40, 0.04);
+    }
+    [data-theme="dark"] {
+      --bg: #0f1217;
+      --surface: #171b22;
+      --surface-subtle: #1e242e;
+      --border: #2a3240;
+      --text: #eef1f6;
+      --text-secondary: #9aa4b4;
+      --text-muted: #6f7a8c;
+      --accent: #60a5fa;
+      --accent-soft: rgba(96, 165, 250, 0.14);
+      --slot-primary: #2dd4bf;
+      --slot-primary-soft: rgba(45, 212, 191, 0.15);
+      --slot-secondary: #60a5fa;
+      --slot-secondary-soft: rgba(96, 165, 250, 0.15);
+      --ok: #4ade80;
+      --ok-soft: rgba(74, 222, 128, 0.14);
+      --warn: #fbbf24;
+      --warn-soft: rgba(251, 191, 36, 0.14);
+      --err: #f87171;
+      --err-soft: rgba(248, 113, 113, 0.14);
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 6px 18px rgba(0, 0, 0, 0.28);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .pill.live { background: var(--ok-soft); color: var(--ok); }
+    .pill.reconnecting { background: var(--warn-soft); color: var(--warn); }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+    .dot.pulse { animation: pulse 1.6s ease-in-out infinite; }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.85); }
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    button.btn, a.btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-family: inherit;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button.btn:hover, a.btn:hover { background: var(--surface-subtle); }
+    button.btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 500;
+    }
+    button.btn.primary:hover { filter: brightness(1.06); }
+    button.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .login-wrap {
+      min-height: calc(100vh - 54px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .login-card {
+      width: 100%;
+      max-width: 380px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 24px;
+    }
+    .login-card h2 { margin: 0 0 6px; font-size: 17px; font-weight: 600; }
+    .login-card p { margin: 0 0 18px; color: var(--text-secondary); font-size: 13px; }
+    .input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 13px;
+      outline: none;
+    }
+    .input:focus { border-color: var(--accent); }
+    .login-err { margin-top: 10px; color: var(--err); font-size: 12px; min-height: 18px; }
+
+    .layout {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 16px;
+      display: grid;
+      grid-template-columns: 336px minmax(0, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .panel-head {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    /* Quota cards (single or symmetrical dual mode) */
+    .quota-dual-grid {
+      grid-column: 1 / -1;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      align-items: stretch;
+    }
+    .quota-dual-grid.single-mode {
+      grid-template-columns: 1fr;
+    }
+    .quota-dual-grid.single-mode .quota-stack {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 12px;
+    }
+    .node-card {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease, opacity 0.2s ease;
+    }
+    .node-card.is-active-primary {
+      border-color: var(--slot-primary);
+      box-shadow: 0 0 0 1px var(--slot-primary-soft), var(--shadow);
+    }
+    .node-card.is-active-secondary {
+      border-color: var(--slot-secondary);
+      box-shadow: 0 0 0 1px var(--slot-secondary-soft), var(--shadow);
+    }
+    .node-card.is-standby { opacity: 0.90; }
+    .node-card.is-standby:hover { opacity: 1; }
+    .node-head-left {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 8px;
+      min-width: 0;
+    }
+    .node-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+    .node-card.slot-primary .node-dot { background: var(--slot-primary); }
+    .node-card.slot-secondary .node-dot { background: var(--slot-secondary); }
+    .node-status-tag {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .node-status-tag.live { background: var(--ok-soft); color: var(--ok); }
+    .node-status-tag.running { background: var(--accent-soft); color: var(--accent); }
+    .node-status-tag.warn { background: var(--warn-soft); color: var(--warn); }
+    .active-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .active-pill.slot-primary { background: var(--slot-primary-soft); color: var(--slot-primary); }
+    .active-pill.slot-secondary { background: var(--slot-secondary-soft); color: var(--slot-secondary); }
+    button.btn.switch-btn {
+      padding: 3px 9px;
+      font-size: 11.5px;
+      font-weight: 500;
+      border-radius: 999px;
+    }
+    button.btn.switch-btn:hover:not(:disabled) {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .quota-head-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+    .quota-stack {
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex: 1;
+    }
+    .quota-group {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 12px;
+    }
+    .quota-group-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .quota-group-models {
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 62%;
+    }
+    .quota-row {
+      display: grid;
+      grid-template-columns: 44px minmax(72px, 1fr) 42px auto;
+      align-items: center;
+      gap: 9px;
+      margin-top: 6px;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .quota-row:first-of-type { margin-top: 0; }
+    .quota-label { color: var(--text-secondary); white-space: nowrap; }
+    .quota-bar { height: 7px; border-radius: 999px; background: var(--border); overflow: hidden; }
+    .quota-fill { height: 100%; border-radius: 999px; background: var(--ok); transition: width 0.35s ease; }
+    .quota-fill.warn { background: var(--warn); }
+    .quota-fill.err { background: var(--err); }
+    .quota-pct { font-weight: 600; text-align: right; color: var(--text); }
+    .quota-reset { font-size: 11.5px; color: var(--text-muted); white-space: nowrap; text-align: right; min-width: 88px; }
+    .quota-empty {
+      padding: 20px 16px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      gap: 6px;
+    }
+    .quota-empty-box {
+      width: 100%;
+      min-height: 120px;
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+      background: var(--surface-subtle);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      gap: 5px;
+    }
+    .quota-empty-title { font-size: 13px; font-weight: 600; color: var(--text-secondary); }
+    .quota-empty-sub { font-size: 12px; color: var(--text-muted); max-width: 340px; }
+    .quota-err-tag { color: var(--warn); font-size: 11.5px; }
+
+    .filter-tabs {
+      display: inline-flex;
+      align-items: center;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .filter-tab {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s;
+    }
+    .filter-tab:hover { color: var(--text); }
+    .filter-tab.active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    }
+
+    .node-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1.4;
+      white-space: nowrap;
+    }
+    .node-tag.slot-primary { background: var(--slot-primary-soft); color: var(--slot-primary); }
+    .node-tag.slot-secondary { background: var(--slot-secondary-soft); color: var(--slot-secondary); }
+
+    .job-list {
+      max-height: calc(100vh - 320px);
+      min-height: 260px;
+      overflow-y: auto;
+    }
+    .job-item {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+    .job-item:last-child { border-bottom: none; }
+    .job-item:hover { background: var(--surface-subtle); }
+    .job-item.selected { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+    .job-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+    .job-row-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .badge.running, .badge.queued { background: var(--accent-soft); color: var(--accent); }
+    .badge.completed { background: var(--ok-soft); color: var(--ok); }
+    .badge.failed { background: var(--err-soft); color: var(--err); }
+    .job-preview {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin-bottom: 4px;
+    }
+    .job-meta { font-size: 11.5px; color: var(--text-secondary); display: flex; flex-wrap: wrap; gap: 8px; }
+    .detail-body { padding: 16px; }
+    .phase-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--surface-subtle);
+      margin-bottom: 14px;
+    }
+    .phase-main { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; min-width: 0; }
+    .phase-stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+    .section-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin: 14px 0 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .timeline {
+      list-style: none;
+      margin: 0;
+      padding: 0 6px 0 0;
+      border-left: 2px solid var(--border);
+      margin-left: 6px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .timeline li {
+      position: relative;
+      padding: 4px 0 6px 14px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      word-break: break-word;
+    }
+    .timeline li::before {
+      content: "";
+      position: absolute;
+      left: -5px;
+      top: 10px;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--border);
+    }
+    .timeline li.latest { color: var(--text); font-weight: 500; }
+    .timeline li.latest::before { background: var(--accent); }
+    .output-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 460px;
+      overflow-y: auto;
+      color: var(--text);
+    }
+    .empty { padding: 44px 20px; text-align: center; color: var(--text-muted); font-size: 13px; }
+    .hidden { display: none !important; }
+
+    @media (max-width: 920px) {
+      .quota-dual-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 820px) {
+      .layout { grid-template-columns: 1fr; padding: 12px; }
+      .job-list { max-height: 260px; min-height: 0; }
+      .topbar { padding: 10px 12px; flex-wrap: wrap; gap: 8px; }
+      .brand { flex-wrap: wrap; gap: 6px; width: 100%; }
+      .actions { width: 100%; justify-content: flex-end; flex-wrap: wrap; }
+      .panel-head { flex-wrap: wrap; gap: 6px; }
+      .quota-head-right { flex-wrap: wrap; gap: 6px; }
+      .quota-stack { padding: 10px 12px; }
+      .quota-row { grid-template-columns: 40px minmax(48px, 1fr) 40px auto; gap: 6px; }
+      .quota-reset { min-width: 0; font-size: 11px; }
+      .quota-group-models { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Antigravity 远程子代理</h1>
+      <span id="connPill" class="pill hidden"><span class="dot"></span><span id="connText">连接中</span></span>
+      <span id="bridgePill" class="pill hidden"><span class="dot"></span><span id="bridgeText">工作机未连接</span></span>
+      <span id="acpPill" class="pill live hidden"><span class="dot"></span><span id="acpText">ACP 在线</span></span>
+      <span id="activePill" class="pill hidden">0 / 3 运行中</span>
+    </div>
+    <div class="actions">
+      <a id="dlAcpBtn" class="btn hidden" href="/api/acp/script" download="work_acp.py" style="text-decoration:none;">下载 ACP 脚本</a>
+      <a id="dlBridgeBtn" class="btn hidden" href="/api/bridge/script" download="work_bridge.py" style="text-decoration:none;">下载桥接脚本</a>
+      <button id="themeBtn" class="btn" type="button">深浅色</button>
+      <button id="logoutBtn" class="btn hidden" type="button">退出</button>
+    </div>
+  </header>
+
+  <main id="loginView" class="login-wrap hidden">
+    <form id="loginForm" class="login-card">
+      <h2>查看实时运行进度</h2>
+      <p>输入访问密钥以解锁实时监控台。</p>
+      <input id="tokenInput" class="input" type="password" autocomplete="current-password" placeholder="Access token..." required />
+      <div id="loginErr" class="login-err"></div>
+      <button class="btn primary" type="submit" style="width:100%;padding:9px 12px;margin-top:4px;">进入监控台</button>
+    </form>
+  </main>
+
+  <main id="appView" class="layout hidden">
+    <section class="quota-dual-grid single-mode" id="quotaDualGrid"></section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <span>任务列表</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <div id="filterTabs" class="filter-tabs hidden" role="tablist" aria-label="按节点筛选"></div>
+          <span id="jobCount" style="color:var(--text-muted);font-weight:500;font-variant-numeric:tabular-nums;">0 条</span>
+        </div>
+      </div>
+      <div id="jobList" class="job-list">
+        <div class="empty">暂无记录，远程 ACP 发起调用后会自动出现在这里。</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <span id="detailTitle">实时详情</span>
+        <div style="display:flex;gap:6px;">
+          <button id="copyConvBtn" class="btn hidden" type="button">复制会话 ID</button>
+          <button id="copyOutBtn" class="btn hidden" type="button">复制正文</button>
+        </div>
+      </div>
+      <div id="detailBody" class="detail-body">
+        <div class="empty">选择左侧任务，或等待客户端发起新调用。</div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const savedTheme = localStorage.getItem("agy_watch_theme");
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      function applyTheme(t) {
+        root.setAttribute("data-theme", t);
+        document.getElementById("themeBtn").textContent = t === "dark" ? "浅色" : "深色";
+      }
+      applyTheme(savedTheme || (mq.matches ? "dark" : "light"));
+      document.getElementById("themeBtn").addEventListener("click", () => {
+        const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        localStorage.setItem("agy_watch_theme", next);
+        applyTheme(next);
+      });
+
+      const loginView = document.getElementById("loginView");
+      const appView = document.getElementById("appView");
+      const quotaDualGrid = document.getElementById("quotaDualGrid");
+      const filterTabsEl = document.getElementById("filterTabs");
+      const connPill = document.getElementById("connPill");
+      const connText = document.getElementById("connText");
+      const bridgePill = document.getElementById("bridgePill");
+      const bridgeText = document.getElementById("bridgeText");
+      const acpPill = document.getElementById("acpPill");
+      const acpText = document.getElementById("acpText");
+      const dlAcpBtn = document.getElementById("dlAcpBtn");
+      const dlBridgeBtn = document.getElementById("dlBridgeBtn");
+      const activePill = document.getElementById("activePill");
+      const logoutBtn = document.getElementById("logoutBtn");
+      const jobListEl = document.getElementById("jobList");
+      const jobCountEl = document.getElementById("jobCount");
+      const detailBody = document.getElementById("detailBody");
+      const detailTitle = document.getElementById("detailTitle");
+      const copyConvBtn = document.getElementById("copyConvBtn");
+      const copyOutBtn = document.getElementById("copyOutBtn");
+
+      let nodes = [];
+      let nodeById = {};
+      const nodeState = {};
+      const esMap = {};
+      let primaryNodeId = "primary";
+      let activeNodeId = "primary";
+      let switchBusy = false;
+      let nodeFilter = "all";
+      let selectedKey = null;
+      const detailCache = new Map();
+      const detailInFlight = new Set();
+
+      function esc(s) {
+        return String(s == null ? "" : s)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function jobKey(nodeId, jobId) { return `${nodeId}:${jobId}`; }
+
+      function fmtSec(v) {
+        if (v == null || !isFinite(v)) return "-";
+        const n = Math.max(0, v);
+        if (n < 60) return n.toFixed(1) + "s";
+        const m = Math.floor(n / 60);
+        const s = (n % 60).toFixed(0).padStart(2, "0");
+        return m + "m" + s + "s";
+      }
+
+      function fmtDateTime(ts) {
+        if (!ts || !isFinite(ts)) return { short: "", full: "" };
+        const d = new Date(ts * 1000);
+        const nowD = new Date();
+        const pad = (n) => String(n).padStart(2, "0");
+        const y = d.getFullYear(), mo = pad(d.getMonth() + 1), da = pad(d.getDate());
+        const hh = pad(d.getHours()), mm = pad(d.getMinutes()), ss = pad(d.getSeconds());
+        const full = `${y}-${mo}-${da} ${hh}:${mm}:${ss}`;
+        const sameYear = y === nowD.getFullYear();
+        const sameDay = sameYear && d.getMonth() === nowD.getMonth() && d.getDate() === nowD.getDate();
+        const short = sameDay ? `今天 ${hh}:${mm}` : (sameYear ? `${mo}-${da} ${hh}:${mm}` : `${y}-${mo}-${da} ${hh}:${mm}`);
+        return { short, full };
+      }
+
+      function detailStamp(j) {
+        return `${j.status}|${j.finished_at || 0}|${j.steps_count || 0}|${j.output_chars || 0}`;
+      }
+
+      function initNodesUI(rawNodes) {
+        const list = (Array.isArray(rawNodes) && rawNodes.length)
+          ? rawNodes
+          : [{ id: "primary", label: "主节点", short_label: "主节点", base: "", slot: "primary" }];
+        nodes = list.map((n, idx) => ({
+          id: String(n.id || (idx === 0 ? "primary" : "secondary")),
+          label: String(n.label || n.id || "节点"),
+          shortLabel: String(n.short_label || n.label || n.id || "节点"),
+          base: String(n.base || ""),
+          slot: n.slot === "secondary" || idx > 0 ? "secondary" : "primary",
+        }));
+        nodeById = Object.fromEntries(nodes.map(n => [n.id, n]));
+        primaryNodeId = nodes[0].id;
+        for (const n of nodes) {
+          if (!nodeState[n.id]) {
+            nodeState[n.id] = {
+              connected: false, loaded: false, jobs: [], max_concurrent: 3,
+              active_count: 0, acp_sessions: 0, bridge: null, quota: null,
+              quotaBusy: false, cooldownTip: "", timeOffset: 0,
+            };
+          }
+        }
+        const isDual = nodes.length > 1;
+        quotaDualGrid.classList.toggle("single-mode", !isDual);
+        quotaDualGrid.innerHTML = nodes.map(n => `
+          <article class="panel node-card slot-${n.slot}" id="nodeCard-${esc(n.id)}">
+            <div class="panel-head">
+              <div class="node-head-left">
+                <span class="node-dot"></span>
+                <span>${esc(n.label)}</span>
+                <span id="nodeStatus-${esc(n.id)}" class="node-status-tag">连接中</span>
+                ${isDual ? `<span id="activeBadge-${esc(n.id)}" class="active-pill slot-${n.slot} hidden">当前使用中</span>` : ""}
+                ${isDual ? `<button id="switchNodeBtn-${esc(n.id)}" class="btn switch-btn hidden" type="button">切换至此号</button>` : ""}
+              </div>
+              <div class="quota-head-right">
+                <span id="quotaCredits-${esc(n.id)}" class="hidden"></span>
+                <span id="quotaMeta-${esc(n.id)}">加载中…</span>
+                <button id="refreshQuotaBtn-${esc(n.id)}" class="btn" type="button">刷新</button>
+              </div>
+            </div>
+            <div id="quotaBody-${esc(n.id)}" class="quota-empty">正在读取官方剩余额度…</div>
+          </article>
+        `).join("");
+
+        for (const n of nodes) {
+          const btn = document.getElementById(`refreshQuotaBtn-${n.id}`);
+          if (btn) btn.addEventListener("click", () => triggerNodeQuotaRefresh(n.id, true));
+          const swBtn = document.getElementById(`switchNodeBtn-${n.id}`);
+          if (swBtn) swBtn.addEventListener("click", () => switchActiveNode(n.id));
+        }
+
+        if (isDual) {
+          filterTabsEl.classList.remove("hidden");
+          filterTabsEl.innerHTML =
+            `<button class="filter-tab active" data-filter="all" type="button">全部</button>` +
+            nodes.map(n => `<button class="filter-tab" data-filter="${esc(n.id)}" type="button">${esc(n.shortLabel)}</button>`).join("");
+          filterTabsEl.querySelectorAll(".filter-tab").forEach(btn => {
+            btn.addEventListener("click", () => {
+              nodeFilter = btn.getAttribute("data-filter") || "all";
+              filterTabsEl.querySelectorAll(".filter-tab").forEach(b => b.classList.toggle("active", b === btn));
+              render();
+            });
+          });
+        } else {
+          filterTabsEl.classList.add("hidden");
+          nodeFilter = "all";
+        }
+      }
+
+      function ensureDetail(job) {
+        if (!job || job.detail_loaded) return;
+        const nid = job.node_id || primaryNodeId;
+        const node = nodeById[nid] || nodes[0];
+        const key = jobKey(nid, job.job_id);
+        const stamp = detailStamp(job);
+        const cached = detailCache.get(key);
+        if (cached && cached.stamp === stamp) return;
+        if (detailInFlight.has(key)) return;
+        detailInFlight.add(key);
+        fetch(`${node.base}/api/jobs/${encodeURIComponent(job.job_id)}`, { cache: "no-store" })
+          .then(r => {
+            if (r.status === 401) { showLogin("登录已过期，请重新输入访问密钥。"); return null; }
+            return r.ok ? r.json() : null;
+          })
+          .then(fullJob => {
+            if (fullJob && fullJob.job_id) {
+              fullJob.node_id = nid;
+              fullJob.node_label = node.label;
+              detailCache.set(key, { stamp: detailStamp(fullJob), data: fullJob });
+              if (selectedKey === key) render();
+            }
+          })
+          .catch(() => {})
+          .finally(() => detailInFlight.delete(key));
+      }
+
+      function fmtResetCountdown(isoStr) {
+        if (!isoStr) return { text: "满额未消耗", full: "" };
+        const ms = Date.parse(isoStr);
+        if (!isFinite(ms) || ms < 946684800000) return { text: "满额未消耗", full: "" };
+        const dt = fmtDateTime(ms / 1000);
+        const diffSec = Math.max(0, Math.floor((ms - Date.now()) / 1000));
+        if (diffSec <= 60) return { text: "即将刷新", full: dt.full };
+        const days = Math.floor(diffSec / 86400);
+        const hours = Math.floor((diffSec % 86400) / 3600);
+        const mins = Math.floor((diffSec % 3600) / 60);
+        let text = days > 0 ? `${days}天${hours}小时后刷新` : (hours > 0 ? `${hours}小时${mins}分后刷新` : `${mins}分钟后刷新`);
+        return { text, full: `预计刷新：${dt.full}` };
+      }
+
+      function renderNodeQuota(node) {
+        const st = nodeState[node.id];
+        const cardEl = document.getElementById(`nodeCard-${node.id}`);
+        const statusEl = document.getElementById(`nodeStatus-${node.id}`);
+        const activeBadgeEl = document.getElementById(`activeBadge-${node.id}`);
+        const switchBtnEl = document.getElementById(`switchNodeBtn-${node.id}`);
+        const creditsEl = document.getElementById(`quotaCredits-${node.id}`);
+        const metaEl = document.getElementById(`quotaMeta-${node.id}`);
+        const bodyEl = document.getElementById(`quotaBody-${node.id}`);
+        const refreshBtn = document.getElementById(`refreshQuotaBtn-${node.id}`);
+        if (!cardEl || !st) return;
+
+        const isDual = nodes.length > 1;
+        const isActive = !isDual || activeNodeId === node.id;
+        const anyRunning = nodes.some(n => Number((nodeState[n.id] || {}).active_count || 0) > 0);
+        cardEl.classList.toggle("is-active-primary", isDual && isActive && node.slot === "primary");
+        cardEl.classList.toggle("is-active-secondary", isDual && isActive && node.slot === "secondary");
+        cardEl.classList.toggle("is-standby", isDual && !isActive);
+        if (activeBadgeEl) activeBadgeEl.classList.toggle("hidden", !isActive);
+        if (switchBtnEl) {
+          switchBtnEl.classList.toggle("hidden", isActive);
+          switchBtnEl.disabled = switchBusy || anyRunning;
+          switchBtnEl.textContent = switchBusy ? "切换中…" : "切换至此号";
+          switchBtnEl.title = anyRunning ? "当前有任务正在运行，请等任务完成后再手动切换" : "仅手动切换，绝不会自动切号";
+        }
+
+        const q = st.quota;
+        const busy = st.quotaBusy || (q && q.loading);
+        refreshBtn.disabled = !!busy;
+        refreshBtn.textContent = busy ? "刷新中…" : "刷新";
+
+        if (st.active_count > 0) { statusEl.className = "node-status-tag running"; statusEl.textContent = `运行中 ${st.active_count}`; }
+        else if (q && q.signed_out) { statusEl.className = "node-status-tag warn"; statusEl.textContent = "待登录"; }
+        else if (st.connected) { statusEl.className = "node-status-tag live"; statusEl.textContent = "在线"; }
+        else if (st.loaded) { statusEl.className = "node-status-tag warn"; statusEl.textContent = "重连中"; }
+        else { statusEl.className = "node-status-tag"; statusEl.textContent = "连接中"; }
+
+        if (!q) {
+          creditsEl.classList.add("hidden");
+          metaEl.textContent = st.loaded ? "等待额度" : "连接中…";
+          bodyEl.className = "quota-empty";
+          bodyEl.innerHTML = `<div class="quota-empty-box"><div class="quota-empty-title">${esc(node.label)}</div><div class="quota-empty-sub">正在读取官方剩余额度…</div></div>`;
+          return;
+        }
+        if (q.remaining_credits != null) { creditsEl.textContent = `积分 ${q.remaining_credits}`; creditsEl.classList.remove("hidden"); }
+        else { creditsEl.classList.add("hidden"); }
+
+        if (st.cooldownTip) metaEl.textContent = st.cooldownTip;
+        else if (q.fetched_at) {
+          const dt = fmtDateTime(q.fetched_at);
+          const errHtml = q.error && !q.signed_out ? ` · <span class="quota-err-tag">刷新失败</span>` : "";
+          metaEl.innerHTML = `<span title="${esc(dt.full)}">${esc(dt.short)}</span>${errHtml}`;
+        } else if (q.loading) metaEl.textContent = "获取中…";
+        else if (q.signed_out) metaEl.textContent = "尚未授权";
+        else if (q.error) metaEl.innerHTML = `<span class="quota-err-tag">获取失败</span>`;
+        else metaEl.textContent = "";
+
+        const groups = Array.isArray(q.groups) ? q.groups : [];
+        if (!groups.length) {
+          bodyEl.className = "quota-empty";
+          if (q.signed_out) {
+            bodyEl.innerHTML = `<div class="quota-empty-box"><div class="quota-empty-title">等待登录 ${esc(node.label)}</div><div class="quota-empty-sub">在服务器完成官方账号登录后，点击右上角「刷新」即可同步剩余额度。</div></div>`;
+          } else {
+            const msg = q.loading ? "正在通过官方 CLI 获取剩余额度…" : (q.error ? `暂未获取到额度（${q.error}），可点击右上角刷新重试。` : "暂无额度数据，点击右上角刷新获取。");
+            bodyEl.innerHTML = `<div class="quota-empty-box"><div class="quota-empty-sub">${esc(msg)}</div></div>`;
+          }
+          return;
+        }
+
+        bodyEl.className = "quota-stack";
+        bodyEl.innerHTML = groups.map(g => {
+          const rowsHtml = (g.buckets || []).map(b => {
+            const pct = typeof b.remaining_pct === "number" ? b.remaining_pct : 0;
+            const pctText = pct >= 100 ? "100%" : (pct <= 0 ? "0%" : pct.toFixed(1).replace(/\.0$/, "") + "%");
+            const cls = pct < 15 ? "err" : (pct < 40 ? "warn" : "");
+            const rst = fmtResetCountdown(b.reset_time);
+            const resetDisplay = (pct >= 99.9 && rst.text === "满额未消耗") ? "满额未消耗" : rst.text;
+            return `
+              <div class="quota-row">
+                <span class="quota-label">${esc(b.label || b.window)}</span>
+                <div class="quota-bar" title="${esc(b.description || "")}"><div class="quota-fill ${cls}" style="width:${Math.max(0, Math.min(100, pct))}%"></div></div>
+                <span class="quota-pct">${esc(pctText)}</span>
+                <span class="quota-reset" title="${esc(rst.full)}">${esc(resetDisplay)}</span>
+              </div>`;
+          }).join("");
+          return `
+            <div class="quota-group">
+              <div class="quota-group-title">
+                <span>${esc(g.label || g.name)}</span>
+                ${g.models_hint ? `<span class="quota-group-models" title="${esc(g.models_hint)}">${esc(g.models_hint)}</span>` : ""}
+              </div>
+              ${rowsHtml}
+            </div>`;
+        }).join("");
+      }
+
+      async function switchActiveNode(targetId) {
+        if (switchBusy || targetId === activeNodeId) return;
+        const anyRunning = nodes.some(n => Number((nodeState[n.id] || {}).active_count || 0) > 0);
+        if (anyRunning) return;
+        switchBusy = true;
+        for (const n of nodes) renderNodeQuota(n);
+        try {
+          const r = await fetch("/api/active-node", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ node: targetId }),
+          });
+          if (r.status === 401) { showLogin("登录已过期，请重新输入访问密钥。"); return; }
+          const data = await r.json().catch(() => ({}));
+          if (r.ok && data.active_node) activeNodeId = data.active_node;
+          else if (data.message) alert(data.message);
+        } catch (_) {
+          alert("切换失败，请稍后重试。");
+        } finally {
+          switchBusy = false;
+          render();
+        }
+      }
+
+      async function triggerNodeQuotaRefresh(nodeId, force) {
+        const node = nodeById[nodeId];
+        const st = nodeState[nodeId];
+        if (!node || !st || st.quotaBusy) return;
+        const prevFetched = st.quota ? st.quota.fetched_at : null;
+        if (force) st.quotaBusy = true;
+        renderNodeQuota(node);
+        try {
+          const r = await fetch(`${node.base}${force ? "/api/quota?refresh=1" : "/api/quota"}`, { cache: "no-store" });
+          if (r.status === 401) { showLogin("登录已过期，请重新输入访问密钥。"); return; }
+          if (r.ok) {
+            const q = await r.json();
+            st.quota = q;
+            if (force && (q.throttled || (prevFetched && q.fetched_at === prevFetched && q.cooldown_remaining > 0))) {
+              st.cooldownTip = `${q.cooldown_remaining || 30}s 后可再刷`;
+              setTimeout(() => { st.cooldownTip = ""; renderNodeQuota(node); }, 2500);
+            }
+          }
+        } catch (_) {
+        } finally {
+          if (force) st.quotaBusy = false;
+          renderNodeQuota(node);
+        }
+      }
+
+      function statusLabel(st) {
+        if (st === "running") return "运行中";
+        if (st === "queued") return "排队中";
+        if (st === "completed") return "已完成";
+        if (st === "failed") return "失败";
+        return st;
+      }
+
+      function nowServerFor(nodeId) {
+        const st = nodeState[nodeId] || nodeState[primaryNodeId] || { timeOffset: 0 };
+        return Date.now() / 1000 + (st.timeOffset || 0);
+      }
+
+      function closeAllSSE() {
+        for (const id of Object.keys(esMap)) {
+          if (esMap[id]) { esMap[id].close(); delete esMap[id]; }
+          if (nodeState[id]) nodeState[id].connected = false;
+        }
+      }
+
+      function showLogin(errMsg) {
+        closeAllSSE();
+        detailCache.clear();
+        detailInFlight.clear();
+        appView.classList.add("hidden");
+        [connPill, bridgePill, acpPill, dlAcpBtn, dlBridgeBtn, activePill, logoutBtn].forEach(el => el.classList.add("hidden"));
+        loginView.classList.remove("hidden");
+        document.getElementById("loginErr").textContent = errMsg || "";
+      }
+
+      function showApp() {
+        loginView.classList.add("hidden");
+        appView.classList.remove("hidden");
+        [connPill, bridgePill, dlAcpBtn, dlBridgeBtn, activePill, logoutBtn].forEach(el => el.classList.remove("hidden"));
+      }
+
+      function getAllJobs() {
+        const list = [];
+        for (const n of nodes) {
+          if (nodeFilter !== "all" && nodeFilter !== n.id) continue;
+          const st = nodeState[n.id];
+          if (st) for (const j of st.jobs) list.push(j);
+        }
+        list.sort((a, b) => {
+          const ar = (a.status === "running" || a.status === "queued") ? 0 : 1;
+          const br = (b.status === "running" || b.status === "queued") ? 0 : 1;
+          if (ar !== br) return ar - br;
+          return (b.created_at || 0) - (a.created_at || 0);
+        });
+        return list;
+      }
+
+      function pickSelection(jobs) {
+        if (!jobs.length) { selectedKey = null; return; }
+        if (selectedKey && jobs.some(j => jobKey(j.node_id, j.job_id) === selectedKey)) return;
+        const running = jobs.find(j => j.status === "running" || j.status === "queued");
+        const chosen = running || jobs[0];
+        selectedKey = jobKey(chosen.node_id, chosen.job_id);
+      }
+
+      function kindLabel(kind) { return kind === "acp_prompt" ? "ACP" : (kind || "任务"); }
+
+      function renderTopbarConn() {
+        if (nodes.length <= 1) {
+          const up = nodes[0] && nodeState[nodes[0].id] && nodeState[nodes[0].id].connected;
+          connPill.className = up ? "pill live" : "pill reconnecting";
+          connText.textContent = up ? "实时连接" : "连接中";
+          return;
+        }
+        const upNodes = nodes.filter(n => nodeState[n.id] && nodeState[n.id].connected);
+        if (upNodes.length === nodes.length) { connPill.className = "pill live"; connText.textContent = "双节点在线"; }
+        else if (upNodes.length > 0) { connPill.className = "pill reconnecting"; connText.textContent = `${upNodes[0].shortLabel}在线 · 重连中`; }
+        else { connPill.className = "pill reconnecting"; connText.textContent = "连接中"; }
+      }
+
+      function render() {
+        if (!nodes.length) return;
+        renderTopbarConn();
+        const totalActive = nodes.reduce((s, n) => s + Number((nodeState[n.id] || {}).active_count || 0), 0);
+        const totalMax = nodes.reduce((s, n) => s + Number((nodeState[n.id] || {}).max_concurrent || 3), 0);
+        activePill.textContent = `${totalActive} / ${totalMax} 运行中`;
+        activePill.className = "pill" + (totalActive > 0 ? " live" : "");
+
+        const acpCnt = nodes.reduce((s, n) => s + Number((nodeState[n.id] || {}).acp_sessions || 0), 0);
+        if (acpCnt > 0) { acpPill.classList.remove("hidden"); acpText.textContent = acpCnt > 1 ? `ACP 在线 · ${acpCnt}` : "ACP 在线"; }
+        else acpPill.classList.add("hidden");
+
+        let br = null;
+        for (const n of nodes) {
+          const b = (nodeState[n.id] || {}).bridge;
+          if (b && b.online) { br = b; break; }
+          if (!br && b) br = b;
+        }
+        if (br && br.online) {
+          const shortRoot = (br.root || "").split(/[\\/]/).filter(Boolean).slice(-1)[0] || br.hostname || "已连接";
+          bridgePill.className = "pill live";
+          bridgeText.textContent = `工作机在线 · ${shortRoot}`;
+          bridgePill.title = `${br.hostname || ""} (${br.os || ""}) | ${br.root || ""} | 命令执行: ${br.allow_exec ? "开" : "关"}`;
+        } else {
+          bridgePill.className = "pill";
+          bridgeText.textContent = "工作机未连接";
+          bridgePill.title = "在本地开发机运行 work_bridge.py 后即可让远端 Antigravity 读写本地项目";
+        }
+
+        for (const n of nodes) renderNodeQuota(n);
+
+        const jobs = getAllJobs();
+        jobCountEl.textContent = `${jobs.length} 条`;
+        pickSelection(jobs);
+
+        if (!jobs.length) {
+          const emptyMsg = nodeFilter === "all" ? "暂无记录，远程 ACP 发起调用后会自动出现在这里。" : `「${(nodeById[nodeFilter] || {}).label || nodeFilter}」暂无任务记录。`;
+          jobListEl.innerHTML = `<div class="empty">${esc(emptyMsg)}</div>`;
+          detailTitle.textContent = "实时详情";
+          copyConvBtn.classList.add("hidden");
+          copyOutBtn.classList.add("hidden");
+          detailBody.innerHTML = '<div class="empty">选择左侧任务，或等待客户端发起新调用。</div>';
+          return;
+        }
+
+        const isDual = nodes.length > 1;
+        jobListEl.innerHTML = jobs.map(j => {
+          const nid = j.node_id || primaryNodeId;
+          const node = nodeById[nid] || nodes[0];
+          const now = nowServerFor(nid);
+          const isRun = j.status === "running" || j.status === "queued";
+          const elapsed = isRun ? (now - j.created_at) : (j.duration_seconds != null ? j.duration_seconds : ((j.finished_at || j.created_at) - j.created_at));
+          const idle = isRun ? (now - j.last_activity_at) : null;
+          const activeHint = idle != null ? `活跃于 ${fmtSec(idle)} 前` : "";
+          const dt = fmtDateTime(j.created_at);
+          const key = jobKey(nid, j.job_id);
+          const sel = key === selectedKey ? " selected" : "";
+          return `
+            <div class="job-item${sel}" data-key="${esc(key)}">
+              <div class="job-row">
+                <div class="job-row-left">
+                  <span class="badge ${esc(j.status)}"><span class="dot${isRun ? " pulse" : ""}"></span>${statusLabel(j.status)}</span>
+                  ${isDual ? `<span class="node-tag slot-${node.slot}">${esc(node.shortLabel)}</span>` : ""}
+                </div>
+                <span style="font-size:11.5px;color:var(--text-muted);font-variant-numeric:tabular-nums;">${fmtSec(elapsed)}</span>
+              </div>
+              <div class="job-preview">${esc(j.prompt_preview || j.kind)}</div>
+              <div class="job-meta">
+                ${dt.short ? `<span title="${esc(dt.full)}">${esc(dt.short)}</span>` : ""}
+                <span>${esc(j.model || "default")}</span>
+                ${activeHint ? `<span>${esc(activeHint)}</span>` : ""}
+              </div>
+            </div>`;
+        }).join("");
+
+        jobListEl.querySelectorAll(".job-item").forEach(el => {
+          el.addEventListener("click", () => { selectedKey = el.getAttribute("data-key"); render(); });
+        });
+
+        const baseJob = jobs.find(j => jobKey(j.node_id, j.job_id) === selectedKey);
+        if (!baseJob) return;
+        const nid = baseJob.node_id || primaryNodeId;
+        const node = nodeById[nid] || nodes[0];
+        const key = jobKey(nid, baseJob.job_id);
+        let job = baseJob;
+        let loadingDetail = false;
+        if (!baseJob.detail_loaded) {
+          const cached = detailCache.get(key);
+          if (cached) {
+            job = Object.assign({}, baseJob, {
+              steps: cached.data.steps || [],
+              partial_text: cached.data.partial_text || "",
+              response_text: cached.data.response_text || "",
+              error: cached.data.error != null ? cached.data.error : baseJob.error,
+              detail_loaded: true,
+            });
+          } else { loadingDetail = true; }
+          if (!cached || cached.stamp !== detailStamp(baseJob)) ensureDetail(baseJob);
+        }
+        const now = nowServerFor(nid);
+        const isRun = job.status === "running" || job.status === "queued";
+        const elapsed = isRun ? (now - job.created_at) : (job.duration_seconds != null ? job.duration_seconds : ((job.finished_at || job.created_at) - job.created_at));
+        const idle = isRun ? Math.max(0, now - job.last_activity_at) : null;
+        const dt = fmtDateTime(job.created_at);
+        const outputText = job.status === "completed" ? (job.response_text || "") : (job.status === "failed" ? (job.error || "") : (job.partial_text || ""));
+
+        detailTitle.textContent = isDual ? `${node.label} · ${kindLabel(job.kind)} · ${job.job_id.slice(0, 8)}` : `${kindLabel(job.kind)} · ${job.job_id.slice(0, 8)}`;
+        copyConvBtn.classList.toggle("hidden", !job.conversation_id);
+        copyOutBtn.classList.toggle("hidden", !outputText);
+        copyConvBtn.onclick = () => navigator.clipboard && navigator.clipboard.writeText(job.conversation_id);
+        copyOutBtn.onclick = () => navigator.clipboard && navigator.clipboard.writeText(outputText);
+
+        const prevBox = detailBody.querySelector(".output-box");
+        const stickBottom = prevBox ? (prevBox.scrollHeight - prevBox.scrollTop - prevBox.clientHeight < 36) : true;
+        const stepsArr = job.steps || [];
+        const stepsCount = job.detail_loaded ? stepsArr.length : (job.steps_count != null ? job.steps_count : stepsArr.length);
+        const stepsHtml = loadingDetail
+          ? '<div style="color:var(--text-muted);font-size:12.5px;">正在加载步骤记录…</div>'
+          : (stepsArr.length ? `<ul class="timeline">${stepsArr.map((s, idx) => `<li class="${idx === stepsArr.length - 1 ? "latest" : ""}">${esc(s)}</li>`).join("")}</ul>` : '<div style="color:var(--text-muted);font-size:12.5px;">等待步骤事件…</div>');
+        const outPlaceholder = loadingDetail ? "正在加载任务详情…" : (isRun ? "思考或调用工具中，尚未开始输出正文…" : "（无正文输出）");
+
+        detailBody.innerHTML = `
+          <div class="phase-banner">
+            <div class="phase-main">
+              <span class="badge ${esc(job.status)}"><span class="dot${isRun ? " pulse" : ""}"></span>${statusLabel(job.status)}</span>
+              ${isDual ? `<span class="node-tag slot-${node.slot}">${esc(node.label)}</span>` : ""}
+              <span>${esc(job.current_phase || statusLabel(job.status))}</span>
+            </div>
+            <div class="phase-stats">
+              ${dt.short ? `<span title="${esc(dt.full)}">时间：${esc(dt.short)}</span>` : ""}
+              <span>模型：${esc(job.model || "default")}</span>
+              <span>耗时：${fmtSec(elapsed)}</span>
+              ${idle != null ? `<span>上次活跃：${fmtSec(idle)} 前</span>` : ""}
+            </div>
+          </div>
+          ${job.prompt_preview ? `<div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:10px;">任务摘要：${esc(job.prompt_preview)}</div>` : ""}
+          <div class="section-title"><span>过程时间线</span><span>${stepsCount} 步</span></div>
+          ${stepsHtml}
+          <div class="section-title"><span>${job.status === "failed" ? "错误信息" : (isRun ? "实时流式输出" : "最终回答")}</span><span>${outputText ? outputText.length + " 字" : ""}</span></div>
+          <div class="output-box">${outputText ? esc(outputText) : outPlaceholder}</div>`;
+
+        const newBox = detailBody.querySelector(".output-box");
+        if (newBox && stickBottom) newBox.scrollTop = newBox.scrollHeight;
+      }
+
+      function applyNodePayload(nodeId, data) {
+        if (!data || !Array.isArray(data.jobs)) return;
+        const node = nodeById[nodeId];
+        const st = nodeState[nodeId];
+        if (!node || !st) return;
+        if (typeof data.server_time === "number") st.timeOffset = data.server_time - Date.now() / 1000;
+        const liveKeys = new Set();
+        const normalizedJobs = data.jobs.map(j => {
+          const item = Object.assign({}, j, { node_id: nodeId, node_label: node.label });
+          const k = jobKey(nodeId, item.job_id);
+          liveKeys.add(k);
+          if (item.detail_loaded) detailCache.set(k, { stamp: detailStamp(item), data: item });
+          return item;
+        });
+        for (const k of Array.from(detailCache.keys())) {
+          if (k.startsWith(nodeId + ":") && !liveKeys.has(k)) detailCache.delete(k);
+        }
+        if (nodeId === primaryNodeId && data.active_node && nodeById[data.active_node]) {
+          activeNodeId = data.active_node;
+        }
+        const prevActive = st.jobs.find(j => j.status === "running");
+        st.loaded = true;
+        st.jobs = normalizedJobs;
+        st.max_concurrent = Number(data.max_concurrent || 3);
+        st.active_count = Number(data.active_count || 0);
+        st.acp_sessions = Number(data.acp_sessions || 0);
+        st.bridge = data.bridge || null;
+        if (data.quota) st.quota = data.quota;
+        const curActive = st.jobs.find(j => j.status === "running");
+        if (curActive && (!prevActive || prevActive.job_id !== curActive.job_id)) {
+          if (nodeFilter === "all" || nodeFilter === nodeId) selectedKey = jobKey(nodeId, curActive.job_id);
+        }
+        render();
+      }
+
+      function connectNodeSSE(node) {
+        if (esMap[node.id]) { esMap[node.id].close(); delete esMap[node.id]; }
+        const es = new EventSource(`${node.base}/api/events`);
+        esMap[node.id] = es;
+        es.onopen = () => { nodeState[node.id].connected = true; renderTopbarConn(); renderNodeQuota(node); };
+        es.onmessage = (e) => { try { nodeState[node.id].connected = true; applyNodePayload(node.id, JSON.parse(e.data)); } catch (_) {} };
+        es.onerror = () => {
+          nodeState[node.id].connected = false;
+          renderTopbarConn();
+          renderNodeQuota(node);
+          fetch(`${node.base}/api/jobs`, { cache: "no-store" }).then(r => { if (r.status === 401) showLogin("登录已过期，请重新输入访问密钥。"); }).catch(() => {});
+        };
+      }
+
+      async function bootNode(node) {
+        try {
+          const r = await fetch(`${node.base}/api/jobs`, { cache: "no-store" });
+          if (r.status === 401) return { unauthorized: true };
+          if (r.ok) {
+            const data = await r.json();
+            applyNodePayload(node.id, data);
+            if (!data.quota || (!data.quota.available && !data.quota.signed_out && !data.quota.loading)) triggerNodeQuotaRefresh(node.id, false);
+          }
+        } catch (_) {}
+        return { unauthorized: false };
+      }
+
+      async function boot() {
+        try {
+          const rPrimary = await fetch("/api/jobs", { cache: "no-store" });
+          if (rPrimary.status === 401) { showLogin(""); return; }
+          const dataPrimary = await rPrimary.json();
+          initNodesUI(dataPrimary.nodes);
+          if (dataPrimary.active_node && nodeById[dataPrimary.active_node]) activeNodeId = dataPrimary.active_node;
+          else activeNodeId = primaryNodeId;
+          showApp();
+          applyNodePayload(primaryNodeId, dataPrimary);
+          if (!dataPrimary.quota || (!dataPrimary.quota.available && !dataPrimary.quota.signed_out && !dataPrimary.quota.loading)) {
+            triggerNodeQuotaRefresh(primaryNodeId, false);
+          }
+          for (const n of nodes.slice(1)) {
+            const res = await bootNode(n);
+            if (res.unauthorized) { showLogin("登录已过期，请重新输入访问密钥。"); return; }
+          }
+          for (const n of nodes) connectNodeSSE(n);
+        } catch (_) {
+          showLogin("无法连接服务端，请稍后刷新。");
+        }
+      }
+
+      document.getElementById("loginForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const tok = document.getElementById("tokenInput").value.trim();
+        document.getElementById("loginErr").textContent = "";
+        try {
+          const r = await fetch("/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: tok }) });
+          if (!r.ok) { document.getElementById("loginErr").textContent = "密钥不正确，请核对后重试。"; return; }
+          document.getElementById("tokenInput").value = "";
+          await boot();
+        } catch (_) { document.getElementById("loginErr").textContent = "请求失败，请检查网络。"; }
+      });
+
+      logoutBtn.addEventListener("click", async () => { await fetch("/auth/logout", { method: "POST" }).catch(() => {}); showLogin(""); });
+
+      setInterval(() => {
+        if (!appView.classList.contains("hidden") && nodes.some(n => Number((nodeState[n.id] || {}).active_count || 0) > 0)) render();
+      }, 1000);
+      setInterval(() => {
+        if (!appView.classList.contains("hidden")) {
+          for (const n of nodes) if (nodeState[n.id] && nodeState[n.id].quota && nodeState[n.id].quota.available) renderNodeQuota(n);
+        }
+      }, 60000);
+
+      boot();
+    })();
+  </script>
+</body>
+</html>

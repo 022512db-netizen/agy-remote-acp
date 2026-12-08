@@ -1,0 +1,29 @@
+[Unit]
+Description=Antigravity Official CLI Remote Headless ACP Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agyremote
+Group=agyremote
+WorkingDirectory=/var/lib/agy-remote/workspace
+Environment=HOME=/var/lib/agy-remote
+Environment=NO_PROXY=127.0.0.1,localhost,::1
+Environment=no_proxy=127.0.0.1,localhost,::1
+EnvironmentFile=/etc/agy-remote/server.env
+ExecStart=/usr/bin/python3 /opt/agy-remote-acp/server.py
+Restart=always
+RestartSec=3
+MemoryHigh=450M
+MemoryMax=700M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/agy-remote /var/lib/agy-remote-state
+# 可选（多沙箱场景）：挂载独立生成的 32 位十六进制随机 machine-id
+# BindReadOnlyPaths=/etc/agy-remote/machine-id:/etc/machine-id
+
+[Install]
+WantedBy=multi-user.target
