@@ -29,6 +29,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if _BASE_DIR not in sys.path:
+    sys.path.insert(0, _BASE_DIR)
+try:
+    import usage_tracker as _usage_tracker
+except Exception:
+    _usage_tracker = None
 _HOME_DIR = os.path.expanduser("~")
 HOST = os.environ.get("AGY_MCP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AGY_MCP_PORT", "8920"))
@@ -49,6 +55,9 @@ AGY_BIN = os.environ.get("AGY_BIN", os.path.join(_HOME_DIR, ".local", "bin", "ag
 WORKSPACE_DIR = os.environ.get("AGY_WORKSPACE_DIR", os.path.join(_HOME_DIR, "workspace"))
 MAGPIE_SESSIONS_DIR = os.environ.get("AGY_MAGPIE_SESSIONS_DIR", "").strip()
 DASHBOARD_HTML_PATH = os.environ.get("AGY_DASHBOARD_HTML", os.path.join(_BASE_DIR, "dashboard.html"))
+USAGE_VIEW_JS_PATH = os.environ.get("AGY_USAGE_VIEW_JS", os.path.join(_BASE_DIR, "usage_view.js"))
+AGY_CLI_DIR = os.environ.get("AGY_CLI_DIR", os.path.join(_HOME_DIR, ".gemini", "antigravity-cli"))
+USAGE_USD_CNY_RATE = float(os.environ.get("AGY_USAGE_USD_CNY_RATE", "7.25") or "7.25")
 WORK_BRIDGE_SCRIPT_PATH = os.environ.get("AGY_WORK_BRIDGE_SCRIPT", os.path.join(_BASE_DIR, "work_bridge.py"))
 WORK_ACP_SCRIPT_PATH = os.environ.get("AGY_WORK_ACP_SCRIPT", os.path.join(_BASE_DIR, "work_acp.py"))
 MAX_ACP_SESSIONS = max(1, int(os.environ.get("AGY_MAX_ACP_SESSIONS", "3")))
@@ -124,6 +133,44 @@ GLOBAL_COND = threading.Condition()
 GLOBAL_SEQ = 0
 WATCH_COOKIE_NAME = "agy_watch"
 DASHBOARD_HTML_BYTES = b""
+USAGE_VIEW_JS_BYTES = b""
+_LOCAL_USAGE_STORE = (
+    _usage_tracker.LocalUsageStore(AGY_CLI_DIR, NODE_ID, NODE_LABELS.get(NODE_ID, NODE_LABEL))
+    if _usage_tracker is not None
+    else None
+)
+_PEER_USAGE_CACHE_LOCK = threading.Lock()
+_PEER_USAGE_CACHE: dict[str, Any] = {"ts": 0.0, "records": []}
+
+
+def _collect_usage_records(include_peer: bool = True, force_refresh: bool = False) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    if _LOCAL_USAGE_STORE is not None:
+        records.extend(_LOCAL_USAGE_STORE.collect())
+    if include_peer and PEER_ACP_URL:
+        now = time.time()
+        peer_recs: list[dict[str, Any]] | None = None
+        if not force_refresh:
+            with _PEER_USAGE_CACHE_LOCK:
+                if now - float(_PEER_USAGE_CACHE.get("ts") or 0.0) < 5.0:
+                    peer_recs = list(_PEER_USAGE_CACHE.get("records") or [])
+        if peer_recs is None:
+            peer_recs = []
+            try:
+                st, raw, _ = _peer_request_json(
+                    PEER_ACP_URL, "GET", "/api/usage?local=1&raw=1", timeout=4.0
+                )
+                if st == 200:
+                    d = json.loads(raw.decode("utf-8", errors="replace"))
+                    if isinstance(d.get("records"), list):
+                        peer_recs = d["records"]
+            except Exception:
+                pass
+            with _PEER_USAGE_CACHE_LOCK:
+                _PEER_USAGE_CACHE["ts"] = now
+                _PEER_USAGE_CACHE["records"] = list(peer_recs)
+        records.extend(peer_recs)
+    return records
 
 # Remote Work-PC Reverse MCP Bridge state (long-polling over standard HTTPS)
 BRIDGE_COND = threading.Condition()
@@ -2200,6 +2247,90 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 return
             self._send_html(DASHBOARD_HTML_BYTES)
             return
+        if path == "/usage-view.js":
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(USAGE_VIEW_JS_BYTES)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(USAGE_VIEW_JS_BYTES)
+            return
+        if path == "/api/usage":
+            if not self._is_authorized(allow_cookie=True):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                return
+            if _usage_tracker is None:
+                self._send_json(HTTPStatus.NOT_IMPLEMENTED, {"error": "usage_tracker_unavailable"})
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            local_only = (qs.get("local") or ["0"])[0] in ("1", "true", "yes")
+            want_raw = (qs.get("raw") or ["0"])[0] in ("1", "true", "yes")
+            want_refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+            want_csv = (qs.get("export") or [""])[0].strip().lower() == "csv"
+            recs = _collect_usage_records(include_peer=not local_only, force_refresh=want_refresh)
+            if want_raw:
+                self._send_json(HTTPStatus.OK, {"node": NODE_ID, "records": recs})
+                return
+            range_key = (qs.get("range") or ["today"])[0].strip().lower()
+            try:
+                tz_off = int((qs.get("tz") or ["-480"])[0])
+            except ValueError:
+                tz_off = -480
+            node_f = (qs.get("node") or ["all"])[0].strip()
+            model_f = (qs.get("model") or ["all"])[0].strip()
+            status_f = (qs.get("status") or ["all"])[0].strip()
+            q_f = (qs.get("q") or [""])[0].strip()
+            date_f = (qs.get("date") or [""])[0].strip()
+            try:
+                lim = int((qs.get("limit") or ["80"])[0])
+            except ValueError:
+                lim = 80
+            try:
+                off = int((qs.get("offset") or ["0"])[0])
+            except ValueError:
+                off = 0
+            if want_csv:
+                agg = _usage_tracker.aggregate_usage(
+                    recs,
+                    range_key=range_key,
+                    tz_offset_min=tz_off,
+                    node_filter=node_f,
+                    model_filter=model_f,
+                    status_filter=status_f,
+                    query=q_f,
+                    date_filter=date_f,
+                    limit=50000,
+                    offset=0,
+                    allow_large=True,
+                    usd_cny_rate=USAGE_USD_CNY_RATE,
+                )
+                csv_bytes = _usage_tracker.export_records_csv(
+                    agg["records"], tz_offset_min=tz_off, usd_cny_rate=USAGE_USD_CNY_RATE
+                )
+                fname = f"agy-usage-{date_f or range_key}.csv"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(csv_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(csv_bytes)
+                return
+            payload = _usage_tracker.aggregate_usage(
+                recs,
+                range_key=range_key,
+                tz_offset_min=tz_off,
+                node_filter=node_f,
+                model_filter=model_f,
+                status_filter=status_f,
+                query=q_f,
+                date_filter=date_f,
+                limit=lim,
+                offset=off,
+                usd_cny_rate=USAGE_USD_CNY_RATE,
+            )
+            self._send_json(HTTPStatus.OK, payload)
+            return
         if path == "/api/jobs":
             if not self._is_authorized(allow_cookie=True):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
@@ -2740,7 +2871,7 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def main() -> None:
-    global DASHBOARD_HTML_BYTES
+    global DASHBOARD_HTML_BYTES, USAGE_VIEW_JS_BYTES
     if not TOKEN or len(TOKEN) < 24:
         sys.stderr.write("ERROR: AGY_MCP_TOKEN must be set (min 24 chars)\n")
         sys.exit(1)
@@ -2749,6 +2880,11 @@ def main() -> None:
             DASHBOARD_HTML_BYTES = f.read()
     else:
         DASHBOARD_HTML_BYTES = b"<!doctype html><meta charset='utf-8'><title>Antigravity</title><p>Dashboard file missing.</p>"
+    if os.path.isfile(USAGE_VIEW_JS_PATH):
+        with open(USAGE_VIEW_JS_PATH, "rb") as f:
+            USAGE_VIEW_JS_BYTES = f.read()
+    else:
+        USAGE_VIEW_JS_BYTES = b""
     os.makedirs(WORKSPACE_DIR, exist_ok=True)
     _load_jobs_history()
     if MAGPIE_SESSIONS_DIR:

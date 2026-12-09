@@ -77,9 +77,10 @@ flowchart LR
   - 成对静默远端 `.gemini/antigravity-cli/` 内部文件读取与零碎只读探索工具（`workpc_read_file` / `list_dir` / `grep` / `find_files` / `status`），绝不发送孤儿 `tool_call_update`；
   - 保留真正修改代码、写入文件、执行命令的关键步骤，并自动将 `MCP Tool workpc_edit_file` 等丑陋标题改写为 **`修改 App.vue`**、**`写入 Main.java`**、**`执行 git status -s`**。
 
-### 5. 零外网依赖实时监控台 & 官方额度看板（`dashboard.html`）
-- **零外部 CDN**，内嵌单页 HTML，支持深浅色切换与手机 390px 自适应，HMAC 签名 `HttpOnly; Secure` Cookie 鉴权（支持免输密钥登录链接 302 洗净 URL）；
+### 5. 零外网依赖实时监控台、官方额度与用量统计（`dashboard.html` + `usage_tracker.py` + `usage_view.js`）
+- **零外部 CDN**，支持深浅色切换与手机 390px 自适应，HMAC 签名 `HttpOnly; Secure` Cookie 鉴权（支持免输密钥登录链接 302 洗净 URL）；
 - **官方额度框**：通过零 Token 消耗的官方 `agy -p "/usage"` 与 `/credits` 获取 5 小时/本周剩余百分比与 AI 积分，内置 **3 分钟缓存 + 30 秒防抖冷却 + `RLock` 防重入死锁 + 未登录秒判**（避免未登录时拉起官方交互登录阻塞 60 秒）；
+- **用量统计面板（`?view=usage`）**：只读解析官方本地 `conversations/*.db` 与 `conversation_summaries.db`（WAL 增量缓存，零第三方依赖），提供 `今天 / 24h / 7d / 30d / 全部` 五档概览（Token、请求、参考等效费用、缓存命中率、平均输出速度与中位首字耗时）、堆叠柱状/折线时间分布、模型/节点分组榜单、模型速度排行、52 周每日热力图下钻、逐次请求明细表与 UTF-8 BOM CSV 导出；双节点模式自动安全聚合对端用量；
 - **双重真源模型校准**：协议乐观跟踪 + 按轮次字节游标读取 `transcript.jsonl` 真实 `PLANNER_RESPONSE.model`，精准还原客户端通过 `session/set_config_option` 切换后的模型与思考档位；
 - **摘要清洗与单行时间线**：自动剥离 Alma 主会话/子代理注入的冗长系统前缀只显示用户真实提问；原地合并「调用工具 + 完成工具」为单行耗时步骤，并持久化 **14 天 / 200 条** 历史（按需加载详情防 SSE 广播膨胀）。
 
@@ -160,13 +161,14 @@ python3 work_bridge.py \
 | `AGY_ACP_IDLE_TIMEOUT_SEC` | `1800` | 空闲 ACP 会话自动回收秒数 |
 | `AGY_JOB_RETENTION_DAYS` | `14` | 历史任务持久化保留天数（最多 `AGY_MAX_STORED_JOBS=200` 条） |
 | `AGY_PEER_ACP_URL` | 空（单节点模式） | 可选对端沙箱回环地址，配置后自动启用双卡与手动单活总闸 |
+| `AGY_USAGE_USD_CNY_RATE` | `7.25` | 用量统计界面人民币参考估算汇率 |
 
 ---
 
 ## 本地测试
 
 ```bash
-python3 -m py_compile server.py work_acp.py work_bridge.py local_mcp_bridge.py
+python3 -m py_compile server.py usage_tracker.py work_acp.py work_bridge.py local_mcp_bridge.py
 python3 -m unittest discover -s tests -v
 ```
 

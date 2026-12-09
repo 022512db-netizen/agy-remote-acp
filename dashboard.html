@@ -539,6 +539,9 @@
       .quota-row { grid-template-columns: 40px minmax(48px, 1fr) 40px auto; gap: 6px; }
       .quota-reset { min-width: 0; font-size: 11px; }
       .quota-group-models { display: none; }
+      .topbar { padding: 10px 12px; gap: 8px; }
+      .actions { width: 100%; justify-content: flex-start; }
+      #dlAcpBtn, #dlBridgeBtn { display: none !important; }
     }
   </style>
 </head>
@@ -546,6 +549,10 @@
   <header class="topbar">
     <div class="brand">
       <h1>Antigravity 远程子代理</h1>
+      <div id="viewSwitch" class="view-switch hidden" role="tablist" aria-label="视图切换">
+        <button class="view-switch-btn active" data-view="live" type="button">实时监控</button>
+        <button class="view-switch-btn" data-view="usage" type="button">用量统计</button>
+      </div>
       <span id="connPill" class="pill hidden"><span class="dot"></span><span id="connText">连接中</span></span>
       <span id="bridgePill" class="pill hidden"><span class="dot"></span><span id="bridgeText">工作机未连接</span></span>
       <span id="acpPill" class="pill live hidden"><span class="dot"></span><span id="acpText">ACP 在线</span></span>
@@ -599,6 +606,9 @@
     </section>
   </main>
 
+  <main id="usageView" class="usage-layout hidden"></main>
+
+  <script src="usage-view.js"></script>
   <script>
     (function () {
       const root = document.documentElement;
@@ -613,10 +623,15 @@
         const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
         localStorage.setItem("agy_watch_theme", next);
         applyTheme(next);
+        if (usageCtrl) usageCtrl.rerender();
       });
 
       const loginView = document.getElementById("loginView");
       const appView = document.getElementById("appView");
+      const usageView = document.getElementById("usageView");
+      const viewSwitchEl = document.getElementById("viewSwitch");
+      let currentView = new URLSearchParams(window.location.search).get("view") === "usage" ? "usage" : "live";
+      let usageCtrl = null;
       const quotaDualGrid = document.getElementById("quotaDualGrid");
       const filterTabsEl = document.getElementById("filterTabs");
       const connPill = document.getElementById("connPill");
@@ -965,16 +980,61 @@
         detailCache.clear();
         detailInFlight.clear();
         appView.classList.add("hidden");
+        usageView.classList.add("hidden");
+        viewSwitchEl.classList.add("hidden");
+        if (usageCtrl) usageCtrl.hideTooltip();
         [connPill, bridgePill, acpPill, dlAcpBtn, dlBridgeBtn, activePill, logoutBtn].forEach(el => el.classList.add("hidden"));
         loginView.classList.remove("hidden");
         document.getElementById("loginErr").textContent = errMsg || "";
       }
 
+      function applyViewVisibility(pushUrl) {
+        const isUsage = currentView === "usage";
+        appView.classList.toggle("hidden", isUsage);
+        usageView.classList.toggle("hidden", !isUsage);
+        viewSwitchEl.querySelectorAll(".view-switch-btn").forEach(btn => {
+          btn.classList.toggle("active", btn.getAttribute("data-view") === currentView);
+        });
+        document.title = isUsage ? "Antigravity 远程子代理 · 用量统计" : "Antigravity 远程子代理 · 实时进度";
+        if (pushUrl && window.history && window.history.replaceState) {
+          const u = new URL(window.location.href);
+          if (isUsage) u.searchParams.set("view", "usage");
+          else u.searchParams.delete("view");
+          window.history.replaceState(null, "", u.pathname + u.search + u.hash);
+        }
+        if (isUsage) {
+          if (!usageCtrl && window.AgyUsageView) {
+            usageCtrl = window.AgyUsageView.createController(usageView, {
+              apiBase: "",
+              onUnauthorized: () => showLogin("登录已过期，请重新输入访问密钥。"),
+            });
+          }
+          if (usageCtrl) usageCtrl.ensureLoaded();
+        } else if (usageCtrl) {
+          usageCtrl.hideTooltip();
+        }
+      }
+
       function showApp() {
         loginView.classList.add("hidden");
-        appView.classList.remove("hidden");
+        viewSwitchEl.classList.remove("hidden");
         [connPill, bridgePill, dlAcpBtn, dlBridgeBtn, activePill, logoutBtn].forEach(el => el.classList.remove("hidden"));
+        applyViewVisibility(false);
       }
+
+      viewSwitchEl.querySelectorAll(".view-switch-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const v = btn.getAttribute("data-view") || "live";
+          if (v === currentView) return;
+          currentView = v;
+          applyViewVisibility(true);
+        });
+      });
+      window.addEventListener("popstate", () => {
+        if (!loginView.classList.contains("hidden")) return;
+        currentView = new URLSearchParams(window.location.search).get("view") === "usage" ? "usage" : "live";
+        applyViewVisibility(false);
+      });
 
       function getAllJobs() {
         const list = [];

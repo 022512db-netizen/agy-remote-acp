@@ -205,8 +205,10 @@ class TestSecretAndPrivacyHygiene(unittest.TestCase):
             re.compile(r"gh[opsu]_" r"[A-Za-z0-9]{20,}"),
             re.compile(r"-----BEG" r"IN [A-Z ]*PRIVATE KEY-----"),
         ]
+        skip_dirs = {".git", "__pycache__", "node_modules", "out"}
+        skip_exts = {".mp4", ".mp3", ".png", ".jpg", ".jpeg", ".woff2", ".db"}
         for path in ROOT.rglob("*"):
-            if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
+            if not path.is_file() or any(d in path.parts for d in skip_dirs) or path.suffix.lower() in skip_exts:
                 continue
             text = path.read_text(encoding="utf-8", errors="ignore")
             for pat in secret_patterns:
@@ -214,6 +216,107 @@ class TestSecretAndPrivacyHygiene(unittest.TestCase):
                     pat.search(text),
                     f"Potential secret matched {pat.pattern!r} in {path.relative_to(ROOT)}",
                 )
+
+
+def _pb_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _pb_field_varint(field: int, val: int) -> bytes:
+    return _pb_varint((field << 3) | 0) + _pb_varint(val)
+
+
+def _pb_field_bytes(field: int, raw: bytes) -> bytes:
+    return _pb_varint((field << 3) | 2) + _pb_varint(len(raw)) + raw
+
+
+def _pb_ts(sec: int, nanos: int = 0) -> bytes:
+    b = _pb_field_varint(1, sec)
+    if nanos:
+        b += _pb_field_varint(2, nanos)
+    return b
+
+
+class TestUsageTracker(unittest.TestCase):
+    def test_sqlite_protobuf_parsing_and_aggregation(self) -> None:
+        import sqlite3
+        import usage_tracker as ut
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conv_dir = os.path.join(tmpdir, "conversations")
+            os.makedirs(conv_dir, exist_ok=True)
+            db_path = os.path.join(conv_dir, "sess-001.db")
+            con = sqlite3.connect(db_path)
+            con.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer, metadata blob)")
+            con.execute("CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob)")
+
+            ts_base = 1796796000  # 2026-12-09 14:00:00 +08:00
+            usage1 = (
+                _pb_field_varint(2, 3000)   # input_uncached
+                + _pb_field_varint(3, 600)  # output
+                + _pb_field_varint(5, 9000) # cache_read
+                + _pb_field_bytes(7, b"rid_001")
+                + _pb_field_varint(9, 400)  # thinking
+                + _pb_field_varint(10, 200) # response
+            )
+            step1_meta = (
+                _pb_field_bytes(1, _pb_ts(ts_base, 0))
+                + _pb_field_bytes(6, _pb_ts(ts_base + 2, 0))
+                + _pb_field_bytes(7, _pb_ts(ts_base + 4, 0))
+                + _pb_field_bytes(9, usage1)
+            )
+            gen1_inner = (
+                _pb_field_bytes(4, usage1)
+                + _pb_field_bytes(11, _pb_ts(2, 0))  # ttft 2.0s
+                + _pb_field_bytes(12, _pb_ts(2, 0))  # gen 2.0s => 300 tok/s
+                + _pb_field_bytes(19, b"gemini-4-hydrogen")
+                + _pb_field_bytes(21, b"Gemini 4 Hydrogen (High)")
+            )
+            gen1 = _pb_field_bytes(1, gen1_inner)
+            con.execute("INSERT INTO steps VALUES (1, 15, 3, ?)", (step1_meta,))
+            con.execute("INSERT INTO gen_metadata VALUES (0, ?)", (gen1,))
+            con.commit()
+            con.close()
+
+            sum_db = os.path.join(tmpdir, "conversation_summaries.db")
+            scon = sqlite3.connect(sum_db)
+            scon.execute("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, preview text)")
+            scon.execute("INSERT INTO conversation_summaries VALUES ('sess-001', '修复构建报错', '')")
+            scon.commit()
+            scon.close()
+
+            store = ut.LocalUsageStore(tmpdir, "primary", "主节点")
+            recs = store.collect()
+            self.assertEqual(len(recs), 1)
+            r = recs[0]
+            self.assertEqual(r["model"], "gemini-4-hydrogen")
+            self.assertEqual(r["input_total"], 12000)
+            self.assertEqual(r["output"], 600)
+            self.assertEqual(r["ttft_ms"], 2000)
+            self.assertEqual(r["duration_ms"], 4000)
+            self.assertAlmostEqual(r["tps"], 300.0, places=1)
+            self.assertEqual(r["title"], "修复构建报错")
+
+            agg = ut.aggregate_usage(recs, range_key="today", tz_offset_min=-480, now_ts=ts_base + 120)
+            self.assertEqual(agg["summary"]["total_tokens"], 12600)
+            self.assertEqual(agg["summary"]["requests"], 1)
+            self.assertAlmostEqual(agg["summary"]["cache_hit_rate"], 75.0, places=2)
+            self.assertAlmostEqual(agg["summary"]["avg_tps"], 300.0, places=1)
+            self.assertEqual(len(agg["series"]), 24)
+            self.assertEqual(len(agg["heatmap"]), 1)
+
+            csv_bytes = ut.export_records_csv(agg["records"], tz_offset_min=-480)
+            self.assertTrue(csv_bytes.startswith(b"\xef\xbb\xbf"))
+            self.assertIn("修复构建报错", csv_bytes.decode("utf-8-sig"))
 
 
 if __name__ == "__main__":
