@@ -328,6 +328,9 @@ class TestWorkBridgeBashShell(unittest.TestCase):
 
         self.assertTrue(wb._is_wsl_bash_shim(r"C:\Windows\System32\bash.exe"))
         self.assertFalse(wb._is_wsl_bash_shim(r"D:\Program Files\Git\usr\bin\bash.exe"))
+        win_kw = wb._subprocess_platform_kwargs(is_windows=True)
+        self.assertEqual(win_kw.get("creationflags"), 0x08000000)
+        self.assertEqual(wb._subprocess_platform_kwargs(is_windows=False), {})
 
         shell_name, shell_exe = wb.resolve_shell("auto")
         self.assertIn(shell_name, ("bash", "git-bash", "sh", "cmd"))

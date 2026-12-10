@@ -2493,6 +2493,8 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                         "last_seen": time.time(),
                     }
                 )
+                if meta_changed:
+                    BRIDGE_COND.notify_all()
             if not was_online or meta_changed:
                 log(f"workpc bridge connected os={os_name} shell={shell_name or 'default'} allow_exec={allow_exec}")
                 _notify_watchers()
@@ -2501,13 +2503,16 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
             item = None
             with BRIDGE_COND:
                 while not BRIDGE_QUEUE:
+                    if bridge_id and BRIDGE_INFO.get("bridge_id") != bridge_id:
+                        break
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         break
                     BRIDGE_COND.wait(timeout=rem)
-                if BRIDGE_QUEUE:
+                if BRIDGE_QUEUE and (not bridge_id or BRIDGE_INFO.get("bridge_id") == bridge_id):
                     item = BRIDGE_QUEUE.pop(0)
-                BRIDGE_INFO["last_seen"] = time.time()
+                if not bridge_id or BRIDGE_INFO.get("bridge_id") == bridge_id:
+                    BRIDGE_INFO["last_seen"] = time.time()
 
             if item is None:
                 self._send_empty(HTTPStatus.NO_CONTENT)

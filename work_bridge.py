@@ -436,6 +436,24 @@ def tool_write_file(root: Path, args: dict[str, Any]) -> str:
     return f"已{action} {rel}（{len(content.encode('utf-8'))} 字节）。"
 
 
+def _subprocess_platform_kwargs(is_windows: bool | None = None) -> dict[str, Any]:
+    """Suppress console window flashes on Windows for all bridge child commands."""
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if not win:
+        return {}
+    kw: dict[str, Any] = {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+    }
+    si_cls = getattr(subprocess, "STARTUPINFO", None)
+    use_show = getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+    if si_cls is not None and use_show:
+        si = si_cls()
+        si.dwFlags |= use_show
+        si.wShowWindow = 0  # SW_HIDE
+        kw["startupinfo"] = si
+    return kw
+
+
 def tool_run_command(
     root: Path,
     args: dict[str, Any],
@@ -454,6 +472,7 @@ def tool_run_command(
     timeout_sec = max(5, min(300, int(args.get("timeout_sec", 60))))
 
     env = _build_cmd_env(shell_name, shell_exe)
+    plat_kw = _subprocess_platform_kwargs()
 
     t0 = time.monotonic()
     if shell_name in ("git-bash", "bash", "sh") and shell_exe:
@@ -462,8 +481,10 @@ def tool_run_command(
             shell=False,
             cwd=str(cwd),
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout_sec,
+            **plat_kw,
         )
     elif shell_name in ("powershell", "pwsh") and shell_exe:
         proc = subprocess.run(
@@ -471,8 +492,10 @@ def tool_run_command(
             shell=False,
             cwd=str(cwd),
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout_sec,
+            **plat_kw,
         )
     else:
         proc = subprocess.run(
@@ -480,8 +503,10 @@ def tool_run_command(
             shell=True,
             cwd=str(cwd),
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout_sec,
+            **plat_kw,
         )
     elapsed = round(time.monotonic() - t0, 2)
     out_txt = decode_cmd_bytes(proc.stdout)
