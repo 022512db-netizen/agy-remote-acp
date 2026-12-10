@@ -359,5 +359,53 @@ class TestWorkBridgeBashShell(unittest.TestCase):
         self.assertEqual(srv._clean_prompt_preview(raw_with_bash_hint), "跑一下单测看看")
 
 
+class TestWorkACPRetry(unittest.TestCase):
+    def test_transient_timeout_retries_but_4xx_fails_fast(self) -> None:
+        import io
+        import urllib.error
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("agy_work_acp", ROOT / "work_acp.py")
+        assert spec and spec.loader
+        wa = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wa)
+
+        client = wa.RemoteACPClient("https://example.invalid", "tok_test")
+
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+            def read(self) -> bytes:
+                return self._body
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        calls = {"n": 0}
+        def fake_open_transient(req, timeout=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.URLError(TimeoutError("WinError 10060 simulated"))
+            return _FakeResp(b'{"acp_id": "abc123"}')
+
+        with mock.patch.object(wa.urllib.request, "urlopen", side_effect=fake_open_transient), mock.patch.object(wa.time, "sleep"):
+            aid = client.open()
+        self.assertEqual(aid, "abc123")
+        self.assertEqual(calls["n"], 2)
+
+        # 409 node_standby must NOT retry
+        calls_409 = {"n": 0}
+        def fake_open_409(req, timeout=None):
+            calls_409["n"] += 1
+            raise urllib.error.HTTPError(req.full_url, 409, "Conflict", {}, io.BytesIO(b'{"error":"node_standby"}'))
+
+        client2 = wa.RemoteACPClient("https://example.invalid", "tok_test")
+        with mock.patch.object(wa.urllib.request, "urlopen", side_effect=fake_open_409), mock.patch.object(wa.time, "sleep"):
+            with self.assertRaises(RuntimeError):
+                client2.open()
+        self.assertEqual(calls_409["n"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

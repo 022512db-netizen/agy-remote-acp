@@ -18,6 +18,7 @@ Supports two modes over pure standard HTTPS (port 443, firewall-friendly, Window
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import signal
@@ -90,6 +91,32 @@ class RemoteACPClient:
             h.update(extra)
         return h
 
+    def _urlopen_retry(
+        self,
+        req: urllib.request.Request,
+        timeout: float = 8.0,
+        attempts: int = 3,
+    ) -> bytes:
+        last_exc: Exception | None = None
+        for idx in range(max(1, attempts)):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as exc:
+                if exc.code in (502, 503, 504) and idx + 1 < attempts and not self.stop_event.is_set():
+                    last_exc = exc
+                    time.sleep(0.4 * (idx + 1))
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                last_exc = exc
+                if idx + 1 < attempts and not self.stop_event.is_set():
+                    time.sleep(0.4 * (idx + 1))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
     def open(self) -> str:
         payload = json.dumps({"auto_approve": self.auto_approve}).encode("utf-8")
         req = urllib.request.Request(
@@ -99,8 +126,8 @@ class RemoteACPClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            raw = self._urlopen_retry(req, timeout=8.0, attempts=3)
+            data = json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:300]
             raise RuntimeError(f"创建远程 ACP 会话失败（HTTP {exc.code}）：{detail}") from exc
@@ -121,8 +148,7 @@ class RemoteACPClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                resp.read()
+            self._urlopen_retry(req, timeout=8.0, attempts=3)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:300]
             raise RuntimeError(f"发送 ACP 消息失败（HTTP {exc.code}）：{detail}") from exc
