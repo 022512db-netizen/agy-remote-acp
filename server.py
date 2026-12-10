@@ -181,6 +181,7 @@ BRIDGE_INFO: dict[str, Any] = {
     "os": "",
     "root": "",
     "allow_exec": False,
+    "shell": "",
     "last_seen": 0.0,
 }
 BRIDGE_QUEUE: list[dict[str, Any]] = []
@@ -328,6 +329,7 @@ def _bridge_status_snapshot() -> dict[str, Any]:
             "os": "",
             "root": "",
             "allow_exec": False,
+            "shell": "",
             "last_seen_ago": None,
         }
     with BRIDGE_COND:
@@ -339,6 +341,7 @@ def _bridge_status_snapshot() -> dict[str, Any]:
             "os": BRIDGE_INFO.get("os", "") if online else "",
             "root": BRIDGE_INFO.get("root", "") if online else "",
             "allow_exec": bool(BRIDGE_INFO.get("allow_exec", False)) if online else False,
+            "shell": BRIDGE_INFO.get("shell", "") if online else "",
             "last_seen_ago": round(max(0.0, now - last_seen), 1) if last_seen > 0 else None,
         }
 
@@ -1534,13 +1537,24 @@ class ACPSession:
                 bridge_snap = _bridge_status_snapshot()
                 if bridge_snap.get("online") and isinstance(params.get("prompt"), list):
                     exec_note = "enabled" if bridge_snap.get("allow_exec") else "disabled"
+                    shell_name = str(bridge_snap.get("shell") or "").strip()
+                    shell_note = f" | shell={shell_name}" if shell_name else ""
                     cwd_note = f" | client_cwd={client_cwd}" if client_cwd else ""
+                    if shell_name in ("git-bash", "bash"):
+                        shell_guidance = (
+                            " `workpc_run_command` executes directly in GNU Bash (`bash -c`, UTF-8, MSYS_NO_PATHCONV=1): "
+                            "write clean POSIX bash commands directly (e.g. `git`, `grep`, `sed`, `awk`, `python`, pipes, `&&`, forward slashes like `E:/path`) "
+                            "and DO NOT wrap commands in `powershell`, `pwsh`, or `cmd /c`."
+                        )
+                    else:
+                        shell_guidance = ""
                     prefix_text = (
                         f"[Work-PC Bridge Online | host={bridge_snap['hostname']} | os={bridge_snap['os']} "
-                        f"| project_root={bridge_snap['root']}{cwd_note} | shell_exec={exec_note}]\n"
+                        f"| project_root={bridge_snap['root']}{cwd_note} | shell_exec={exec_note}{shell_note}]\n"
                         "You are connected to the user's local work computer via the `workpc` MCP server "
                         "(`workpc_status`, `workpc_list_dir`, `workpc_find_files`, `workpc_grep`, "
-                        "`workpc_read_file`, `workpc_edit_file`, `workpc_write_file`, `workpc_run_command`). "
+                        "`workpc_read_file`, `workpc_edit_file`, `workpc_write_file`, `workpc_run_command`)."
+                        f"{shell_guidance} "
                         "For any task involving inspecting, searching, editing, creating files, or running commands "
                         "on the user's local project, ALWAYS use the `workpc_*` MCP tools instead of the empty remote workspace.\n\n"
                     )
@@ -2448,6 +2462,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
             os_name = (qs.get("os") or [""])[0][:40]
             root_dir = (qs.get("root") or [""])[0][:260]
             allow_exec = (qs.get("allow_exec") or ["0"])[0] in ("1", "true", "True", "yes")
+            shell_name = (qs.get("shell") or [""])[0][:32]
             bridge_id = (qs.get("bridge_id") or [""])[0][:64]
             try:
                 wait_s = max(1.0, min(25.0, float((qs.get("wait") or ["25"])[0])))
@@ -2463,6 +2478,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                     BRIDGE_INFO.get("hostname") != host_name
                     or BRIDGE_INFO.get("root") != root_dir
                     or BRIDGE_INFO.get("allow_exec") != allow_exec
+                    or BRIDGE_INFO.get("shell") != shell_name
                     or BRIDGE_INFO.get("bridge_id") != bridge_id
                 ):
                     meta_changed = True
@@ -2473,11 +2489,12 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                         "os": os_name,
                         "root": root_dir,
                         "allow_exec": allow_exec,
+                        "shell": shell_name,
                         "last_seen": time.time(),
                     }
                 )
             if not was_online or meta_changed:
-                log(f"workpc bridge connected os={os_name} allow_exec={allow_exec}")
+                log(f"workpc bridge connected os={os_name} shell={shell_name or 'default'} allow_exec={allow_exec}")
                 _notify_watchers()
 
             deadline = time.monotonic() + wait_s

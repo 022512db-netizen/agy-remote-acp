@@ -112,11 +112,11 @@ TOOLS_SPEC = [
     },
     {
         "name": "workpc_run_command",
-        "description": "Run a shell command inside the user's local work PC project directory (for builds, tests, git status/diff, linters, etc.).",
+        "description": "Run a shell command inside the user's local work PC project directory (for builds, tests, git status/diff, linters, etc.). Executes directly in the bridge's configured shell (Git Bash on Windows when available — write clean POSIX bash commands directly and DO NOT wrap commands in PowerShell/pwsh/cmd).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "Shell command to execute."},
+                "command": {"type": "string", "description": "Shell command to execute (prefer clean POSIX bash syntax when bridge shell is git-bash/bash)."},
                 "cwd": {"type": "string", "default": ".", "description": "Relative working directory inside project root."},
                 "timeout_sec": {"type": "integer", "default": 60, "minimum": 5, "maximum": 300},
             },
@@ -142,6 +142,7 @@ def call_local_status() -> tuple[bool, str]:
                     "os": d.get("os"),
                     "project_root": d.get("root"),
                     "shell_exec_enabled": d.get("allow_exec"),
+                    "shell": d.get("shell") or "default",
                     "last_seen_ago_sec": d.get("last_seen_ago"),
                 },
                 ensure_ascii=False,

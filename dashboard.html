@@ -1097,7 +1097,7 @@
           const shortRoot = (br.root || "").split(/[\\/]/).filter(Boolean).slice(-1)[0] || br.hostname || "已连接";
           bridgePill.className = "pill live";
           bridgeText.textContent = `工作机在线 · ${shortRoot}`;
-          bridgePill.title = `${br.hostname || ""} (${br.os || ""}) | ${br.root || ""} | 命令执行: ${br.allow_exec ? "开" : "关"}`;
+          bridgePill.title = `${br.hostname || ""} (${br.os || ""}) | ${br.root || ""} | 命令执行: ${br.allow_exec ? "开" : "关"}${br.shell ? " | 终端: " + br.shell : ""}`;
         } else {
           bridgePill.className = "pill";
           bridgeText.textContent = "工作机未连接";

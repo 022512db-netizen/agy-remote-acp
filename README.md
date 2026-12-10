@@ -68,6 +68,7 @@ flowchart LR
 ### 3. 反向工作机本地代码桥（`work_bridge.py`）
 - 工作电脑无需开端口、无需内网穿透，运行单文件 `work_bridge.py` 主动向服务端发起 HTTPS 长轮询；
 - 所有读写、搜索、编辑与命令执行**严格锁定在 `--root` 指定目录内**（防 `../` 与符号链接越界），支持 `--no-exec` 禁用远程命令仅保留只读/改文件；
+- **默认优先使用 Git Bash / GNU Bash（`--shell auto`）**：Windows 下自动探测 Git for Windows 的 `usr\bin\bash.exe`（自动跳过 WSL 占位程序，开启 `UTF-8` 与 `MSYS_NO_PATHCONV=1` 防路径乱转），彻底告别慢且易踩转义坑的 PowerShell/cmd，并自动通知远端模型直写 POSIX Bash 命令；
 - 内置跨机路径兜底：当客户端传来 Windows 盘符路径（如 `E:\workspace\app`）时，服务端自动兜底为远端安全工作区并告知 `agy` 通过 `workpc_*` 操作真实本地代码，避免误读远端空目录。
 
 ### 4. 面向 ACP 客户端的协议级降噪与美化

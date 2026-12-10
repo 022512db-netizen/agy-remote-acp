@@ -22,6 +22,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -92,6 +93,133 @@ def decode_cmd_bytes(data: bytes) -> str:
         except UnicodeDecodeError:
             continue
     return data.decode("utf-8", errors="replace")
+
+
+def _is_wsl_bash_shim(path_str: str) -> bool:
+    norm = (path_str or "").replace("/", "\\").lower()
+    return (
+        norm.endswith("\\system32\\bash.exe")
+        or norm.endswith("\\sysnative\\bash.exe")
+        or "\\windowsapps\\" in norm
+    )
+
+
+def find_windows_git_bash() -> str | None:
+    """Locate a real Git Bash / MSYS2 bash.exe on Windows (skipping WSL shims)."""
+    candidates: list[str] = []
+
+    git_exe = shutil.which("git")
+    if git_exe:
+        gp = Path(git_exe).resolve()
+        # e.g. D:\Program Files\Git\cmd\git.exe or ...\mingw64\bin\git.exe
+        for parent in (gp.parent.parent, gp.parent.parent.parent):
+            candidates.append(str(parent / "usr" / "bin" / "bash.exe"))
+            candidates.append(str(parent / "bin" / "bash.exe"))
+
+    which_bash = shutil.which("bash")
+    if which_bash and not _is_wsl_bash_shim(which_bash):
+        candidates.append(which_bash)
+
+    roots: list[Path] = []
+    for env_k in ("ProgramFiles", "ProgramFiles(x86)"):
+        v = os.environ.get(env_k)
+        if v:
+            roots.append(Path(v) / "Git")
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        roots.append(Path(local_app) / "Programs" / "Git")
+    roots.append(Path.home() / "scoop" / "apps" / "git" / "current")
+    for drive in ("C:", "D:", "E:", "F:"):
+        roots.append(Path(drive + "\\Program Files\\Git"))
+        roots.append(Path(drive + "\\Program Files (x86)\\Git"))
+        roots.append(Path(drive + "\\Git"))
+        roots.append(Path(drive + "\\msys64"))
+
+    for r in roots:
+        candidates.append(str(r / "usr" / "bin" / "bash.exe"))
+        candidates.append(str(r / "bin" / "bash.exe"))
+
+    seen: set[str] = set()
+    for c in candidates:
+        key = os.path.normcase(c)
+        if key in seen:
+            continue
+        seen.add(key)
+        if os.path.isfile(c) and not _is_wsl_bash_shim(c):
+            return c
+    return None
+
+
+def resolve_shell(shell_opt: str = "auto") -> tuple[str, str | None]:
+    """Resolve the shell used by workpc_run_command.
+
+    Returns (shell_label, executable_path). Defaults to Git Bash on Windows (when installed)
+    and GNU Bash on POSIX systems for fast, clean, UTF-8 execution without PowerShell overhead.
+    """
+    opt = (shell_opt or "auto").strip()
+    opt_low = opt.lower()
+
+    if opt_low not in ("auto", "bash", "git-bash", "cmd", "powershell", "pwsh", "sh"):
+        if os.path.isfile(opt):
+            base = os.path.basename(opt).lower()
+            if "bash" in base:
+                lbl = "git-bash" if os.name == "nt" else "bash"
+                return lbl, opt
+            if "pwsh" in base or "powershell" in base:
+                return "powershell", opt
+            return os.path.splitext(base)[0] or "custom", opt
+        raise FileNotFoundError(f"指定的 shell 路径不存在：{opt}")
+
+    if opt_low == "cmd":
+        return "cmd", None
+    if opt_low in ("powershell", "pwsh"):
+        exe = shutil.which("pwsh") if opt_low == "pwsh" else (shutil.which("powershell") or shutil.which("pwsh"))
+        return opt_low, exe or opt_low
+    if opt_low == "sh":
+        return "sh", shutil.which("sh") or "/bin/sh"
+
+    # auto / bash / git-bash
+    if os.name == "nt":
+        found = find_windows_git_bash()
+        if found:
+            return "git-bash", found
+        if opt_low in ("bash", "git-bash"):
+            raise FileNotFoundError("未在本机找到 Git Bash（bash.exe），请安装 Git for Windows 或通过 --shell 指定完整路径。")
+        return "cmd", None
+
+    bash_exe = shutil.which("bash") or ("/bin/bash" if os.path.isfile("/bin/bash") else None)
+    if bash_exe:
+        return "bash", bash_exe
+    if opt_low in ("bash", "git-bash"):
+        raise FileNotFoundError("未在本机找到 bash，请通过 --shell 指定完整路径。")
+    return "sh", None
+
+
+def _build_cmd_env(shell_name: str, shell_exe: str | None) -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("AGY_MCP_TOKEN", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    if shell_name in ("git-bash", "bash"):
+        env["LANG"] = "C.UTF-8"
+        env["LC_ALL"] = "C.UTF-8"
+        if os.name == "nt":
+            env["MSYS_NO_PATHCONV"] = "1"
+            env["MSYS2_ARG_CONV_EXCL"] = "*"
+            if shell_exe:
+                bp = Path(shell_exe).resolve()
+                extra_dirs: list[str] = [str(bp.parent)]
+                # Add sibling usr/bin and mingw64/bin when launching from Git root
+                git_root = bp.parent.parent.parent if bp.parent.name.lower() == "bin" and bp.parent.parent.name.lower() == "usr" else bp.parent.parent
+                for sub in (git_root / "usr" / "bin", git_root / "mingw64" / "bin", git_root / "cmd"):
+                    if sub.is_dir():
+                        extra_dirs.append(str(sub))
+                cur_path = env.get("PATH", "")
+                cur_parts = [os.path.normcase(p) for p in cur_path.split(os.pathsep) if p]
+                prepend = [d for d in dict.fromkeys(extra_dirs) if os.path.normcase(d) not in cur_parts]
+                if prepend:
+                    env["PATH"] = os.pathsep.join(prepend) + (os.pathsep + cur_path if cur_path else "")
+    return env
 
 
 def tool_list_dir(root: Path, args: dict[str, Any]) -> str:
@@ -308,7 +436,13 @@ def tool_write_file(root: Path, args: dict[str, Any]) -> str:
     return f"已{action} {rel}（{len(content.encode('utf-8'))} 字节）。"
 
 
-def tool_run_command(root: Path, args: dict[str, Any], allow_exec: bool) -> str:
+def tool_run_command(
+    root: Path,
+    args: dict[str, Any],
+    allow_exec: bool,
+    shell_name: str = "cmd",
+    shell_exe: str | None = None,
+) -> str:
     if not allow_exec:
         raise PermissionError("当前桥接脚本启动时禁用了命令执行（--no-exec）。")
     command = str(args.get("command") or "").strip()
@@ -319,19 +453,36 @@ def tool_run_command(root: Path, args: dict[str, Any], allow_exec: bool) -> str:
         raise NotADirectoryError(f"工作目录不存在：{args.get('cwd', '.')}")
     timeout_sec = max(5, min(300, int(args.get("timeout_sec", 60))))
 
-    env = os.environ.copy()
-    env.pop("AGY_MCP_TOKEN", None)
-    env["PYTHONIOENCODING"] = "utf-8"
+    env = _build_cmd_env(shell_name, shell_exe)
 
     t0 = time.monotonic()
-    proc = subprocess.run(
-        command,
-        shell=True,
-        cwd=str(cwd),
-        env=env,
-        capture_output=True,
-        timeout=timeout_sec,
-    )
+    if shell_name in ("git-bash", "bash", "sh") and shell_exe:
+        proc = subprocess.run(
+            [shell_exe, "-c", command],
+            shell=False,
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            timeout=timeout_sec,
+        )
+    elif shell_name in ("powershell", "pwsh") and shell_exe:
+        proc = subprocess.run(
+            [shell_exe, "-NoProfile", "-Command", command],
+            shell=False,
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            timeout=timeout_sec,
+        )
+    else:
+        proc = subprocess.run(
+            command,
+            shell=True,
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            timeout=timeout_sec,
+        )
     elapsed = round(time.monotonic() - t0, 2)
     out_txt = decode_cmd_bytes(proc.stdout)
     err_txt = decode_cmd_bytes(proc.stderr)
@@ -342,10 +493,17 @@ def tool_run_command(root: Path, args: dict[str, Any], allow_exec: bool) -> str:
         raw_cut = combined.encode("utf-8")[:MAX_CMD_OUTPUT_BYTES].decode("utf-8", errors="ignore")
         combined = raw_cut + "\n...（输出已截断至 32KB）"
     rel_cwd = cwd.relative_to(root).as_posix()
-    return f"[exit_code={proc.returncode} | cwd={rel_cwd} | elapsed={elapsed}s]\n{combined or '（无输出）'}"
+    return f"[exit_code={proc.returncode} | shell={shell_name} | cwd={rel_cwd} | elapsed={elapsed}s]\n{combined or '（无输出）'}"
 
 
-def execute_tool(root: Path, allow_exec: bool, tool: str, args: dict[str, Any]) -> tuple[bool, str]:
+def execute_tool(
+    root: Path,
+    allow_exec: bool,
+    tool: str,
+    args: dict[str, Any],
+    shell_name: str = "cmd",
+    shell_exe: str | None = None,
+) -> tuple[bool, str]:
     try:
         if tool == "workpc_list_dir":
             return True, tool_list_dir(root, args)
@@ -360,7 +518,7 @@ def execute_tool(root: Path, allow_exec: bool, tool: str, args: dict[str, Any]) 
         if tool == "workpc_write_file":
             return True, tool_write_file(root, args)
         if tool == "workpc_run_command":
-            return True, tool_run_command(root, args, allow_exec)
+            return True, tool_run_command(root, args, allow_exec, shell_name=shell_name, shell_exe=shell_exe)
         return False, f"未知本地工具：{tool}"
     except subprocess.TimeoutExpired:
         return False, "本地命令执行超时。"
@@ -380,7 +538,15 @@ def post_result(base_url: str, token: str, call_id: str, ok: bool, output: str) 
         r.read()
 
 
-def handle_call_async(base_url: str, token: str, root: Path, allow_exec: bool, item: dict[str, Any]) -> None:
+def handle_call_async(
+    base_url: str,
+    token: str,
+    root: Path,
+    allow_exec: bool,
+    shell_name: str,
+    shell_exe: str | None,
+    item: dict[str, Any],
+) -> None:
     call_id = str(item.get("call_id") or "")
     tool = str(item.get("tool") or "")
     args = item.get("args") if isinstance(item.get("args"), dict) else {}
@@ -388,7 +554,7 @@ def handle_call_async(base_url: str, token: str, root: Path, allow_exec: bool, i
     brief_s = f"({str(brief)[:50]})" if brief else ""
     t0 = time.monotonic()
     log(f"-> 执行 {tool}{brief_s}")
-    ok, output = execute_tool(root, allow_exec, tool, args)
+    ok, output = execute_tool(root, allow_exec, tool, args, shell_name=shell_name, shell_exe=shell_exe)
     ms = int((time.monotonic() - t0) * 1000)
     try:
         post_result(base_url, token, call_id, ok, output)
@@ -403,6 +569,11 @@ def main() -> None:
     ap.add_argument("--url", default=os.environ.get("AGY_MCP_URL", DEFAULT_SERVER), help="远端服务地址（或环境变量 AGY_MCP_URL，如 https://agy.example.com）")
     ap.add_argument("--token", default=os.environ.get("AGY_MCP_TOKEN", ""), help="访问密钥（推荐放环境变量 AGY_MCP_TOKEN）")
     ap.add_argument("--no-exec", action="store_true", help="仅允许文件读写与搜索，禁用远程执行本地命令")
+    ap.add_argument(
+        "--shell",
+        default=os.environ.get("AGY_BRIDGE_SHELL", "auto"),
+        help="执行命令使用的终端（auto 默认在 Windows 优先 Git Bash，可选 bash/git-bash/cmd/powershell 或完整路径）",
+    )
     args = ap.parse_args()
 
     root = Path(args.root).expanduser().resolve()
@@ -423,6 +594,12 @@ def main() -> None:
         sys.exit(1)
 
     allow_exec = not args.no_exec
+    try:
+        shell_name, shell_exe = resolve_shell(args.shell)
+    except Exception as exc:
+        sys.stderr.write(f"错误：{exc}\n")
+        sys.exit(1)
+
     bridge_id = uuid.uuid4().hex[:12]
     hostname = socket.gethostname()
     os_name = f"{platform.system()} {platform.release()}".strip()
@@ -432,6 +609,8 @@ def main() -> None:
     log(f"  服务端地址 : {base_url}")
     log(f"  授权根目录 : {root}")
     log(f"  命令执行   : {'开启（可通过 --no-exec 关闭）' if allow_exec else '已禁用（仅文件读写/搜索）'}")
+    if allow_exec:
+        log(f"  命令终端   : {shell_name}{f' ({shell_exe})' if shell_exe else ''}")
     log(f"  按 Ctrl+C 可随时断开")
     log("=" * 56)
 
@@ -441,6 +620,7 @@ def main() -> None:
             "os": os_name,
             "root": str(root),
             "allow_exec": "1" if allow_exec else "0",
+            "shell": shell_name,
             "bridge_id": bridge_id,
             "wait": "25",
         }
@@ -467,7 +647,7 @@ def main() -> None:
                     if isinstance(item, dict) and item.get("call_id"):
                         threading.Thread(
                             target=handle_call_async,
-                            args=(base_url, token, root, allow_exec, item),
+                            args=(base_url, token, root, allow_exec, shell_name, shell_exe, item),
                             daemon=True,
                         ).start()
             except urllib.error.HTTPError as e:

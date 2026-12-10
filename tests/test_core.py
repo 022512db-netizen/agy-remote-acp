@@ -319,5 +319,42 @@ class TestUsageTracker(unittest.TestCase):
             self.assertIn("修复构建报错", csv_bytes.decode("utf-8-sig"))
 
 
+class TestWorkBridgeBashShell(unittest.TestCase):
+    def test_bash_command_execution_and_prefix_cleaning(self) -> None:
+        spec = importlib.util.spec_from_file_location("agy_work_bridge", ROOT / "work_bridge.py")
+        assert spec and spec.loader
+        wb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wb)
+
+        self.assertTrue(wb._is_wsl_bash_shim(r"C:\Windows\System32\bash.exe"))
+        self.assertFalse(wb._is_wsl_bash_shim(r"D:\Program Files\Git\usr\bin\bash.exe"))
+
+        shell_name, shell_exe = wb.resolve_shell("auto")
+        self.assertIn(shell_name, ("bash", "git-bash", "sh", "cmd"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = wb.tool_run_command(
+                pathlib.Path(tmpdir).resolve(),
+                {"command": "printf 'hello|中文' | tr 'a-z' 'A-Z'"},
+                allow_exec=True,
+                shell_name=shell_name,
+                shell_exe=shell_exe,
+            )
+            self.assertIn("exit_code=0", out)
+            self.assertIn(f"shell={shell_name}", out)
+            self.assertIn("HELLO|中文", out)
+
+        raw_with_bash_hint = (
+            "[Work-PC Bridge Online | host=DEVBOX | os=Windows 10 | project_root=E:\\app | shell_exec=enabled | shell=git-bash]\n"
+            "You are connected to the user's local work computer via the `workpc` MCP server. "
+            "`workpc_run_command` executes directly in GNU Bash (`bash -c`, UTF-8, MSYS_NO_PATHCONV=1): "
+            "write clean POSIX bash commands directly and DO NOT wrap commands in `powershell`, `pwsh`, or `cmd /c`. "
+            "For any task involving inspecting, searching, editing, creating files, or running commands "
+            "on the user's local project, ALWAYS use the `workpc_*` MCP tools instead of the empty remote workspace.\n\n"
+            "跑一下单测看看"
+        )
+        self.assertEqual(srv._clean_prompt_preview(raw_with_bash_hint), "跑一下单测看看")
+
+
 if __name__ == "__main__":
     unittest.main()
