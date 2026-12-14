@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import re
+import select
 import shutil
 import sqlite3
 import subprocess
@@ -118,6 +119,11 @@ SYNC_SIGNATURES: dict[str, tuple[float, int]] = {}
 QUOTA_CACHE_TTL_SEC = max(60, int(os.environ.get("AGY_QUOTA_CACHE_TTL_SEC", "180")))
 QUOTA_MIN_REFRESH_SEC = max(15, int(os.environ.get("AGY_QUOTA_MIN_REFRESH_SEC", "30")))
 CREDITS_CACHE_TTL_SEC = 600
+TIER_CACHE_TTL_SEC = 21600
+TIER_CACHE_PATH = os.environ.get(
+    "AGY_TIER_CACHE_PATH",
+    os.path.join(os.path.dirname(JOBS_HISTORY_PATH) or ".", "tier-cache.json"),
+)
 QUOTA_LOCK = threading.RLock()
 QUOTA_STATE: dict[str, Any] = {
     "available": False,
@@ -126,6 +132,10 @@ QUOTA_STATE: dict[str, Any] = {
     "fetched_at": 0.0,
     "credits_fetched_at": 0.0,
     "remaining_credits": None,
+    "tier_id": None,
+    "tier_name": None,
+    "tier_label": None,
+    "tier_fetched_at": 0.0,
     "groups": [],
     "error": None,
 }
@@ -475,9 +485,180 @@ def _quota_snapshot_locked() -> dict[str, Any]:
         "fetched_at": fetched_at if fetched_at > 0 else None,
         "cooldown_remaining": cooldown,
         "remaining_credits": QUOTA_STATE.get("remaining_credits"),
+        "tier_id": QUOTA_STATE.get("tier_id"),
+        "tier_name": QUOTA_STATE.get("tier_name"),
+        "tier_label": QUOTA_STATE.get("tier_label"),
         "groups": list(QUOTA_STATE.get("groups") or []),
         "error": QUOTA_STATE.get("error"),
     }
+
+
+def _normalize_tier(raw_tier: Any) -> tuple[str | None, str | None, str | None]:
+    if not isinstance(raw_tier, dict):
+        return None, None, None
+    tid = str(raw_tier.get("id") or "").strip() or None
+    tname = str(raw_tier.get("name") or "").strip() or None
+    if not tid and not tname:
+        return None, None, None
+    hay = f"{tid or ''} {tname or ''}".lower()
+    if "ultra" in hay:
+        label = "Ultra"
+    elif "pro" in hay:
+        label = "Pro"
+    elif "enterprise" in hay or "business" in hay or "team" in hay:
+        label = "Enterprise"
+    elif "free" in hay or "standard" in hay or "legacy" in hay:
+        label = "Free"
+    else:
+        short = re.sub(r"^google\s+ai\s+", "", tname or "", flags=re.I).strip()
+        label = (short or tid or "")[:24] or None
+    return tid, tname, label
+
+
+def _save_tier_cache(tid: str | None, tname: str | None, tlabel: str | None, ts: float) -> None:
+    if not TIER_CACHE_PATH or not (tid or tname):
+        return
+    try:
+        parent = os.path.dirname(TIER_CACHE_PATH)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{TIER_CACHE_PATH}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(
+                {"tier_id": tid, "tier_name": tname, "tier_label": tlabel, "fetched_at": ts},
+                f,
+                ensure_ascii=False,
+            )
+        os.replace(tmp, TIER_CACHE_PATH)
+    except Exception:
+        pass
+
+
+def _load_tier_cache() -> None:
+    if not TIER_CACHE_PATH or not os.path.isfile(TIER_CACHE_PATH):
+        return
+    try:
+        data = json.load(open(TIER_CACHE_PATH, "r", encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        tid, tname, tlabel = _normalize_tier({"id": data.get("tier_id"), "name": data.get("tier_name")})
+        if tlabel or tname or tid:
+            with QUOTA_LOCK:
+                QUOTA_STATE["tier_id"] = tid
+                QUOTA_STATE["tier_name"] = tname
+                QUOTA_STATE["tier_label"] = tlabel or data.get("tier_label")
+                QUOTA_STATE["tier_fetched_at"] = float(data.get("fetched_at") or 0.0)
+    except Exception:
+        pass
+
+
+def _record_official_tier(raw_tier: Any, persist: bool = True) -> bool:
+    tid, tname, tlabel = _normalize_tier(raw_tier)
+    if not (tid or tname):
+        return False
+    now = time.time()
+    changed = False
+    with QUOTA_LOCK:
+        if (
+            QUOTA_STATE.get("tier_id") != tid
+            or QUOTA_STATE.get("tier_name") != tname
+            or QUOTA_STATE.get("tier_label") != tlabel
+        ):
+            changed = True
+        QUOTA_STATE["tier_id"] = tid
+        QUOTA_STATE["tier_name"] = tname
+        QUOTA_STATE["tier_label"] = tlabel
+        QUOTA_STATE["tier_fetched_at"] = now
+    if persist:
+        _save_tier_cache(tid, tname, tlabel, now)
+    return changed
+
+
+def _probe_official_tier(timeout_sec: int = 12) -> dict[str, Any] | None:
+    """Read official subscription tier from native `agy acp` session _meta without creating leftover DBs."""
+    if not _has_official_oauth_file():
+        return None
+    proc: subprocess.Popen[str] | None = None
+    created_sid: str | None = None
+    try:
+        proc = subprocess.Popen(
+            [AGY_BIN, "acp"],
+            cwd=WORKSPACE_DIR,
+            env=build_clean_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdin and proc.stdout
+        deadline = time.monotonic() + max(5, timeout_sec)
+
+        def rpc(req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n")
+            proc.stdin.flush()
+            while time.monotonic() < deadline:
+                rem = max(0.2, deadline - time.monotonic())
+                rlist, _, _ = select.select([proc.stdout], [], [], rem)
+                if not rlist:
+                    return None
+                line = proc.stdout.readline()
+                if not line:
+                    return None
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and obj.get("id") == req_id:
+                    return obj
+            return None
+
+        init_res = rpc(
+            1,
+            "initialize",
+            {"protocolVersion": 1, "clientInfo": {"name": "agy-tier-probe", "version": "1.0"}},
+        )
+        if not init_res or "error" in init_res:
+            return None
+
+        res: dict[str, Any] | None = None
+        lst = rpc(2, "session/list", {})
+        sessions = ((lst or {}).get("result") or {}).get("sessions") if isinstance(lst, dict) else None
+        if isinstance(sessions, list) and sessions:
+            sid = str((sessions[0] or {}).get("sessionId") or "").strip()
+            if sid:
+                res = rpc(3, "session/resume", {"sessionId": sid, "cwd": WORKSPACE_DIR, "mcpServers": []})
+        if not res or "error" in res:
+            res = rpc(4, "session/new", {"cwd": WORKSPACE_DIR, "mcpServers": []})
+            if isinstance(res, dict):
+                csid = str(((res.get("result") or {}).get("sessionId")) or "").strip()
+                if csid:
+                    created_sid = csid
+        result_obj = (res or {}).get("result") if isinstance(res, dict) else None
+        meta = result_obj.get("_meta") if isinstance(result_obj, dict) else None
+        ag_meta = meta.get("antigravity") if isinstance(meta, dict) else None
+        tier = ag_meta.get("tier") if isinstance(ag_meta, dict) else None
+        return tier if isinstance(tier, dict) else None
+    except Exception:
+        return None
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if created_sid and RE_CONV_ID.match(created_sid):
+            conv_db = os.path.join(AGY_CLI_DIR, "conversations", f"{created_sid}.db")
+            for ext in ("", "-wal", "-shm"):
+                try:
+                    if os.path.isfile(conv_db + ext):
+                        os.remove(conv_db + ext)
+                except OSError:
+                    pass
 
 
 def _quota_snapshot() -> dict[str, Any]:
@@ -601,6 +782,12 @@ def _refresh_quota_sync(force: bool = False) -> dict[str, Any]:
             return snap
         credits_ts = float(QUOTA_STATE.get("credits_fetched_at") or 0.0)
         need_credits = QUOTA_STATE.get("remaining_credits") is None or (now - credits_ts) >= CREDITS_CACHE_TTL_SEC
+        tier_ts = float(QUOTA_STATE.get("tier_fetched_at") or 0.0)
+        need_tier = (
+            not QUOTA_STATE.get("tier_label")
+            or force
+            or (now - tier_ts) >= TIER_CACHE_TTL_SEC
+        )
         QUOTA_STATE["loading"] = True
     _notify_watchers()
 
@@ -608,6 +795,7 @@ def _refresh_quota_sync(force: bool = False) -> dict[str, Any]:
         u_obj, u_err = _run_official_agy_command("/usage", timeout_sec=20)
         credits_val: Any = None
         credits_ok = False
+        tier_obj: dict[str, Any] | None = None
         if u_obj and not u_err and need_credits:
             c_obj, c_err = _run_official_agy_command("/credits", timeout_sec=15)
             if c_obj and not c_err:
@@ -615,10 +803,14 @@ def _refresh_quota_sync(force: bool = False) -> dict[str, Any]:
                 if isinstance(cdata, dict) and "remaining_credits" in cdata:
                     credits_val = cdata["remaining_credits"]
                     credits_ok = True
+        if u_obj and not u_err and need_tier:
+            tier_obj = _probe_official_tier(timeout_sec=12)
         done_ts = time.time()
         if u_obj and not u_err:
             udata = (u_obj.get("command") or {}).get("data")
             groups = _parse_quota_groups(udata.get("groups") if isinstance(udata, dict) else [])
+            if tier_obj:
+                _record_official_tier(tier_obj, persist=True)
             with QUOTA_LOCK:
                 QUOTA_STATE["available"] = bool(groups)
                 QUOTA_STATE["signed_out"] = False
@@ -629,7 +821,7 @@ def _refresh_quota_sync(force: bool = False) -> dict[str, Any]:
                     QUOTA_STATE["remaining_credits"] = credits_val
                     QUOTA_STATE["credits_fetched_at"] = done_ts
                 QUOTA_STATE["loading"] = False
-            log(f"official quota refreshed groups={len(groups)}")
+            log(f"official quota refreshed groups={len(groups)} tier={QUOTA_STATE.get('tier_label')}")
         else:
             err_msg = u_err or "官方额度查询失败"
             err_low = err_msg.lower()
@@ -1148,6 +1340,11 @@ class ACPSession:
                         self.session_active_job.pop(cid, None)
 
             if was_new and isinstance(res, dict):
+                meta = res.get("_meta") if isinstance(res.get("_meta"), dict) else None
+                ag_meta = meta.get("antigravity") if isinstance(meta, dict) else None
+                raw_tier = ag_meta.get("tier") if isinstance(ag_meta, dict) else None
+                if isinstance(raw_tier, dict) and _record_official_tier(raw_tier, persist=True):
+                    _notify_watchers()
                 sid = res.get("sessionId")
                 cur_mdl = (res.get("models") or {}).get("currentModelId") if isinstance(res.get("models"), dict) else None
                 cfg_opts = res.get("configOptions")
@@ -3059,6 +3256,7 @@ def main() -> None:
         USAGE_VIEW_JS_BYTES = b""
     os.makedirs(WORKSPACE_DIR, exist_ok=True)
     _load_jobs_history()
+    _load_tier_cache()
     if MAGPIE_SESSIONS_DIR:
         sync_sessions_for_magpie()
         threading.Thread(target=_periodic_magpie_sync_loop, daemon=True).start()

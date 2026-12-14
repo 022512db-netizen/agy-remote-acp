@@ -156,7 +156,11 @@ export default async function AntigravityRemoteACPPlugin(_input, options = {}) {
 
         const activeNode = activeRes?.ok && activeRes.data?.active_node ? String(activeRes.data.active_node) : ""
         const isActive = activeNode ? activeNode === nodeId : false
-        const plan = activeNode ? (isActive ? "当前使用中" : "备用待命") : ""
+        const statusText = activeNode ? (isActive ? "当前使用中" : "备用待命") : ""
+        const tierLabel = quotaRes?.ok && typeof quotaRes.data?.tier_label === "string"
+          ? quotaRes.data.tier_label.trim()
+          : ""
+        const plan = [tierLabel, statusText].filter(Boolean).join(" · ")
 
         const actions = []
         if (activeNode && !isActive) {

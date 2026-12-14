@@ -424,9 +424,24 @@ class TestMagpiePluginIntegration(unittest.TestCase):
         # Ensure zero inference models are exposed to Magpie routing
         self.assertIn("models: {}", host_js)
         self.assertIn("/api/quota?cached=1", host_js)
+        self.assertIn("tier_label", host_js)
+
+        self.assertEqual(
+            srv._normalize_tier({"id": "g1-pro-tier", "name": "Google AI Pro"}),
+            ("g1-pro-tier", "Google AI Pro", "Pro"),
+        )
+        self.assertEqual(
+            srv._normalize_tier({"id": "g1-ultra-lite-tier", "name": "Google AI Ultra"}),
+            ("g1-ultra-lite-tier", "Google AI Ultra", "Ultra"),
+        )
+        self.assertEqual(
+            srv._normalize_tier({"id": "free-tier", "name": "Free"}),
+            ("free-tier", "Free", "Free"),
+        )
 
         dash = (ROOT / "dashboard.html").read_text(encoding="utf-8")
         self.assertIn(".view-switch-btn.active", dash)
+        self.assertIn("tier-pill", dash)
         self.assertIn("/_magpie/service/", dash)
         self.assertIn("createAuthEventSource", dash)
 

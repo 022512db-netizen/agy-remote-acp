@@ -290,6 +290,39 @@
     .node-status-tag.live { background: var(--ok-soft); color: var(--ok); }
     .node-status-tag.running { background: var(--accent-soft); color: var(--accent); }
     .node-status-tag.warn { background: var(--warn-soft); color: var(--warn); }
+    .tier-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+    }
+    .tier-pill.ultra {
+      background: rgba(168, 85, 247, 0.13);
+      color: #7c3aed;
+      border-color: rgba(168, 85, 247, 0.32);
+    }
+    .tier-pill.pro {
+      background: rgba(37, 99, 235, 0.11);
+      color: #2563eb;
+      border-color: rgba(37, 99, 235, 0.28);
+    }
+    [data-theme="dark"] .tier-pill.ultra {
+      background: rgba(192, 132, 252, 0.18);
+      color: #d8b4fe;
+      border-color: rgba(192, 132, 252, 0.38);
+    }
+    [data-theme="dark"] .tier-pill.pro {
+      background: rgba(96, 165, 250, 0.16);
+      color: #93c5fd;
+      border-color: rgba(96, 165, 250, 0.34);
+    }
     .active-pill {
       display: inline-flex;
       align-items: center;
@@ -960,6 +993,7 @@
               <div class="node-head-left">
                 <span class="node-dot"></span>
                 <span>${esc(n.label)}</span>
+                <span id="nodeTier-${esc(n.id)}" class="tier-pill hidden"></span>
                 <span id="nodeStatus-${esc(n.id)}" class="node-status-tag">连接中</span>
                 ${isDual ? `<span id="activeBadge-${esc(n.id)}" class="active-pill slot-${n.slot} hidden">当前使用中</span>` : ""}
                 ${isDual ? `<button id="switchNodeBtn-${esc(n.id)}" class="btn switch-btn hidden" type="button">切换至此号</button>` : ""}
@@ -1067,6 +1101,20 @@
         }
 
         const q = st.quota;
+        const tierEl = document.getElementById(`nodeTier-${node.id}`);
+        if (tierEl) {
+          const tLabel = q && q.tier_label ? String(q.tier_label).trim() : "";
+          if (tLabel) {
+            const tl = tLabel.toLowerCase();
+            tierEl.className = "tier-pill" + (tl.includes("ultra") ? " ultra" : (tl.includes("pro") ? " pro" : ""));
+            tierEl.textContent = tLabel;
+            const fullName = q.tier_name || tLabel;
+            tierEl.title = q.tier_id ? `${fullName} (${q.tier_id})` : fullName;
+          } else {
+            tierEl.className = "tier-pill hidden";
+            tierEl.textContent = "";
+          }
+        }
         const busy = st.quotaBusy || (q && q.loading);
         refreshBtn.disabled = !!busy;
         refreshBtn.textContent = busy ? "刷新中…" : "刷新";
