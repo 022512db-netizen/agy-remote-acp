@@ -407,5 +407,101 @@ class TestWorkACPRetry(unittest.TestCase):
         self.assertEqual(calls_409["n"], 1)
 
 
+class TestMagpiePluginIntegration(unittest.TestCase):
+    def test_plugin_manifest_and_dashboard_guards(self) -> None:
+        plugin_dir = ROOT / "magpie-plugin"
+        pkg = json.loads((plugin_dir / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(pkg.get("main"), "host.js")
+        page_cfg = pkg.get("magpie", {}).get("page", {})
+        self.assertEqual(page_cfg.get("file"), "page/index.html")
+        self.assertEqual(page_cfg.get("service", {}).get("port"), 8920)
+        # Prevent CSP inline-script regression in Magpie sandbox
+        boot_html = (plugin_dir / "page" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<script src="boot.js"></script>', boot_html)
+        self.assertNotIn("<script>\n", boot_html)
+
+        host_js = (plugin_dir / "host.js").read_text(encoding="utf-8")
+        # Ensure zero inference models are exposed to Magpie routing
+        self.assertIn("models: {}", host_js)
+        self.assertIn("/api/quota?cached=1", host_js)
+
+        dash = (ROOT / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn(".view-switch-btn.active", dash)
+        self.assertIn("/_magpie/service/", dash)
+        self.assertIn("createAuthEventSource", dash)
+
+    def test_cors_single_header_and_cached_quota_and_peer_proxy(self) -> None:
+        import http.client
+        import threading
+        from unittest import mock
+
+        old_tok = srv.TOKEN
+        old_peer = srv.PEER_ACP_URL
+        old_base = srv.PEER_PUBLIC_BASE
+        srv.TOKEN = "test-magpie-plugin-token-123456"
+        srv.PEER_ACP_URL = "http://127.0.0.1:18999"
+        srv.PEER_PUBLIC_BASE = "/node2"
+
+        httpd = srv.ReusableThreadingHTTPServer(("127.0.0.1", 0), srv.RemoteACPHandler)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            # 1. OPTIONS preflight must emit exactly ONE Access-Control-Allow-Origin header
+            conn.request("OPTIONS", "/node2/api/jobs", headers={"Origin": "null"})
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 204)
+            acao_vals = [v for k, v in r.getheaders() if k.lower() == "access-control-allow-origin"]
+            self.assertEqual(acao_vals, ["*"])
+
+            # 2. Dashboard HTML must allow SAMEORIGIN framing (not DENY)
+            conn.request("GET", "/")
+            r_html = conn.getresponse()
+            r_html.read()
+            self.assertEqual(r_html.status, 200)
+            self.assertEqual(r_html.getheader("X-Frame-Options"), "SAMEORIGIN")
+
+            # 3. /api/quota?cached=1 must NOT trigger async refresh when cached snapshot exists
+            with srv.QUOTA_LOCK:
+                srv.QUOTA_STATE["fetched_at"] = 1797215000.0
+                srv.QUOTA_STATE["available"] = True
+            with mock.patch.object(srv, "_trigger_quota_refresh_async") as m_ref:
+                conn.request(
+                    "GET",
+                    "/api/quota?cached=1",
+                    headers={"Authorization": f"Bearer {srv.TOKEN}", "Origin": "null"},
+                )
+                rq = conn.getresponse()
+                rq.read()
+                self.assertEqual(rq.status, 200)
+                m_ref.assert_not_called()
+
+            # 4. Single-port peer proxy /{PEER_PUBLIC_BASE}/api/jobs forwards cleanly
+            with mock.patch.object(
+                srv,
+                "_peer_request_json",
+                return_value=(200, b'{"jobs":[],"node_id":"secondary"}', "application/json; charset=utf-8"),
+            ) as m_peer:
+                conn.request(
+                    "GET",
+                    "/node2/api/jobs",
+                    headers={"Authorization": f"Bearer {srv.TOKEN}", "Origin": "null"},
+                )
+                rp = conn.getresponse()
+                body = json.loads(rp.read())
+                self.assertEqual(rp.status, 200)
+                self.assertEqual(body.get("node_id"), "secondary")
+                m_peer.assert_called_once()
+            conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            srv.TOKEN = old_tok
+            srv.PEER_ACP_URL = old_peer
+            srv.PEER_PUBLIC_BASE = old_base
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -57,8 +57,8 @@
       gap: 14px;
     }
     [data-theme="dark"] .usage-layout {
-      --u-muted: #98a4b8;
-      --u-sec: #c3cde0;
+      --u-muted: #a2afc4;
+      --u-sec: #c9d3e4;
     }
     .u-toolbar {
       display: flex;
@@ -221,7 +221,7 @@
       line-height: 1.5;
       display: flex;
       flex-wrap: wrap;
-      gap: 0 5px;
+      gap: 2px 10px;
     }
     .u-nowrap { white-space: nowrap; }
     .u-hit-bar {
@@ -376,9 +376,12 @@
     .u-rank-meta {
       font-size: 11.5px;
       color: var(--u-muted);
-      margin-top: 2px;
+      margin-top: 3px;
       font-variant-numeric: tabular-nums;
       line-height: 1.45;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1px 9px;
     }
     .u-rank-bar {
       margin-top: 5px;
@@ -618,10 +621,28 @@
     return map[key];
   }
 
+  function safeStorageGet(key, fallback) {
+    try {
+      const v = window.localStorage.getItem(key);
+      return v == null ? fallback : v;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function safeStorageSet(key, val) {
+    try {
+      window.localStorage.setItem(key, val);
+    } catch (_) {}
+  }
+
   function createController(containerEl, opts) {
     injectStyles();
     const apiBase = (opts && opts.apiBase) || "";
     const onUnauthorized = (opts && opts.onUnauthorized) || function () {};
+    const getAuthHeaders = (opts && opts.getAuthHeaders) || function () { return {}; };
+    const embedMode = Boolean(opts && opts.embedMode);
+    const copyTextFn = (opts && opts.copyText) || null;
 
     const state = {
       range: "today",
@@ -634,7 +655,7 @@
       chartType: "bar",
       groupBy: "model",
       hmMetric: "tokens",
-      currency: localStorage.getItem("agy_usage_currency") || "CNY",
+      currency: safeStorageGet("agy_usage_currency", "CNY") || "CNY",
       sortCol: "avg_tps",
       sortDir: "desc",
       limit: 80,
@@ -712,7 +733,7 @@
       updateRefreshBtnState(true);
       try {
         const url = `${apiBase}/api/usage?${buildQueryParams({ offset: state.offset })}`;
-        const r = await fetch(url, { cache: "no-store" });
+        const r = await fetch(url, { cache: "no-store", headers: getAuthHeaders() });
         if (r.status === 401) {
           onUnauthorized();
           return;
@@ -1176,7 +1197,7 @@
             </div>
             <div class="u-row-right">
               <input class="u-search" id="uSearchInput" type="search" placeholder="搜索模型、会话、摘要…" value="${esc(state.q)}" />
-              <button type="button" class="btn" id="uExportCsvBtn">导出 CSV</button>
+              <button type="button" class="btn" id="uExportCsvBtn">${embedMode ? "复制 CSV" : "导出 CSV"}</button>
             </div>
           </div>
           <div class="u-note">估算费用按公开 API 单价折算，实际调用走官方 Antigravity 订阅配额。</div>
@@ -1188,9 +1209,7 @@
             <div class="u-kpi-val">${esc(fmtTokens(sum.total_tokens))}</div>
             <div class="u-kpi-sub">
               <span class="u-nowrap">输入 ${esc(fmtTokens(sum.input_uncached))}</span>
-              <span>·</span>
               <span class="u-nowrap">输出 ${esc(fmtTokens(sum.output))}</span>
-              <span>·</span>
               <span class="u-nowrap">缓存 ${esc(fmtTokens(sum.cache_read))}</span>
             </div>
           </div>
@@ -1198,9 +1217,8 @@
             <div class="u-kpi-head"><span class="u-kpi-label">请求</span></div>
             <div class="u-kpi-val">${esc(fmtCount(sum.requests))}</div>
             <div class="u-kpi-sub">
-              ${sum.err_requests > 0 ? `<span class="u-slow u-nowrap">${sum.err_requests} 失败</span><span>·</span>` : ""}
+              ${sum.err_requests > 0 ? `<span class="u-slow u-nowrap">${sum.err_requests} 失败</span>` : ""}
               <span class="u-nowrap">成功 ${esc(fmtSuccessRate(sum.success_rate, sum.err_requests))}</span>
-              <span>·</span>
               <span class="u-nowrap">${sum.sessions || 0} 个会话</span>
             </div>
           </div>
@@ -1222,7 +1240,6 @@
             <div class="u-kpi-val">${sum.avg_tps > 0 ? `${Math.round(sum.avg_tps)}<span class="u-kpi-unit">token/秒</span>` : "—"}</div>
             <div class="u-kpi-sub">
               <span class="u-nowrap">首字中位 ${esc(fmtMs(sum.median_ttft_ms))}</span>
-              <span>·</span>
               <span class="u-nowrap">均耗 ${esc(fmtMs(sum.avg_duration_ms))}</span>
             </div>
           </div>
@@ -1267,7 +1284,12 @@
                       <span class="u-rank-val">${esc(fmtMetricVal(valNum, state.metric))}</span>
                     </div>
                     <div class="u-rank-meta">
-                      ${g.requests} 个请求 · ${esc(fmtMoney(g.cost_usd, state.currency, rate, false))} · ${g.avg_tps > 0 ? Math.round(g.avg_tps) + " token/秒" : "—"} · 首字 ${esc(fmtMs(g.median_ttft_ms))} · 命中率 ${Number(g.cache_hit_rate || 0).toFixed(1)}% · ${shareText}
+                      <span class="u-nowrap">${g.requests} 个请求</span>
+                      <span class="u-nowrap">${esc(fmtMoney(g.cost_usd, state.currency, rate, false))}</span>
+                      <span class="u-nowrap">${g.avg_tps > 0 ? Math.round(g.avg_tps) + " token/秒" : "—"}</span>
+                      <span class="u-nowrap">首字 ${esc(fmtMs(g.median_ttft_ms))}</span>
+                      <span class="u-nowrap">命中率 ${Number(g.cache_hit_rate || 0).toFixed(1)}%</span>
+                      <span class="u-nowrap">${shareText}</span>
                     </div>
                     <div class="u-rank-bar"><div class="u-rank-bar-fill" style="width:${Math.min(100, Math.max(2, Number(shareRaw || 0)))}%;background:${col}"></div></div>
                   </div>
@@ -1420,7 +1442,7 @@
       containerEl.querySelectorAll("[data-cur]").forEach((btn) => {
         btn.addEventListener("click", () => {
           state.currency = btn.getAttribute("data-cur");
-          localStorage.setItem("agy_usage_currency", state.currency);
+          safeStorageSet("agy_usage_currency", state.currency);
           render();
         });
       });
@@ -1459,8 +1481,40 @@
 
       const csvBtn = containerEl.querySelector("#uExportCsvBtn");
       if (csvBtn) {
-        csvBtn.addEventListener("click", () => {
+        csvBtn.addEventListener("click", async () => {
           const url = `${apiBase}/api/usage?${buildQueryParams({ exportCsv: true, offset: 0, limit: 50000 })}`;
+          if (embedMode) {
+            const origText = csvBtn.textContent;
+            csvBtn.disabled = true;
+            csvBtn.textContent = "生成中…";
+            try {
+              const r = await fetch(url, { cache: "no-store", headers: getAuthHeaders() });
+              if (r.status === 401) {
+                onUnauthorized();
+                return;
+              }
+              if (!r.ok) throw new Error("HTTP " + r.status);
+              const csvText = await r.text();
+              if (copyTextFn) {
+                await copyTextFn(csvText);
+              } else if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(csvText);
+              }
+              csvBtn.textContent = "已复制 CSV";
+              setTimeout(() => {
+                csvBtn.textContent = origText;
+                csvBtn.disabled = false;
+              }, 1800);
+              return;
+            } catch (_) {
+              csvBtn.textContent = "复制失败";
+              setTimeout(() => {
+                csvBtn.textContent = origText;
+                csvBtn.disabled = false;
+              }, 1800);
+              return;
+            }
+          }
           window.location.href = url;
         });
       }

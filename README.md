@@ -149,6 +149,22 @@ python3 work_bridge.py \
 
 ---
 
+## 集成到 Magpie（可选：统一概览额度 + 侧边栏监控）
+
+如果同机运行 [Magpie](https://github.com/yetone/magpie)，可以直接把内置的 `magpie-plugin/` 注册为本地插件，无需再多开一个浏览器页签：
+
+- **概览页原生额度卡片**：在 Magpie「观测 → 用量 → 概览」的额度墙中，与其它订阅并排展示单/双节点的 5 小时与本周官方额度、重置倒计时，并支持卡片内一键 **切换至此号** 与 **刷新额度**（只读缓存，不频刷上游）；
+- **侧边栏实时监控台**：在 Magpie 左侧边栏直接查看实时任务时间线、流式正文、手动切号与用量统计，自动同步 Magpie 深浅色与壁纸；
+- **严格合规边界**：插件注册的 Provider 模型列表为空（`models: {}`），绝不接管、代理或转发任何 Antigravity 模型请求，也不读取任何 Google OAuth 凭证。
+
+```bash
+# 安装本地插件并配置 agy-remote-acp 端口与访问密钥
+magpie plugin add /path/to/agy-remote-acp/magpie-plugin
+magpie plugin options /path/to/agy-remote-acp/magpie-plugin '{"port":8920,"token":"<你的访问密钥>"}'
+```
+
+---
+
 ## 常用环境变量
 
 | 变量名 | 默认值 | 说明 |

@@ -1,0 +1,27 @@
+{
+  "name": "magpie-agy-remote-acp",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Magpie UI & read-only quota plugin for Antigravity Remote ACP (zero model traffic proxy)",
+  "main": "host.js",
+  "magpie": {
+    "name": "Antigravity 远程代理",
+    "summary": "在 Magpie 概览页同步查看 Antigravity 额度与一键切号，并在侧边栏查看远程 ACP 实时进度（纯只读额度与界面集成，不接管任何模型流量）",
+    "page": {
+      "title": "Antigravity ACP",
+      "titles": {
+        "zh": "Antigravity 远程代理",
+        "zh-CN": "Antigravity 远程代理",
+        "zh-TW": "Antigravity 遠端代理",
+        "en": "Antigravity ACP"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "keepAlive": true,
+      "service": {
+        "port": 8920,
+        "option": "port"
+      }
+    }
+  }
+}

@@ -2038,6 +2038,16 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
         # Suppress default access log that may leak paths/headers
         pass
 
+    def _write_cors_headers(self, force: bool = False) -> None:
+        origin = (self.headers.get("Origin") or "").strip()
+        if force or origin == "null":
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, X-API-Key, Content-Type, Accept, Cache-Control",
+            )
+
     def _send_json(
         self,
         status: int,
@@ -2050,6 +2060,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._write_cors_headers()
         if close:
             self.send_header("Connection", "close")
             self.close_connection = True
@@ -2065,9 +2076,11 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
         status: int,
         extra_headers: dict[str, str] | None = None,
         close: bool = False,
+        force_cors: bool = False,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Length", "0")
+        self._write_cors_headers(force=force_cors)
         if close:
             self.send_header("Connection", "close")
             self.close_connection = True
@@ -2076,6 +2089,104 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.end_headers()
         self.wfile.flush()
+
+    def _proxy_peer_json(
+        self,
+        method: str,
+        upstream_path: str,
+        body: bytes | None = None,
+        timeout: float = 30.0,
+    ) -> None:
+        if not PEER_ACP_URL:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "peer_not_configured"})
+            return
+        try:
+            st, raw, ctype = _peer_request_json(
+                PEER_ACP_URL, method, upstream_path, body=body, timeout=timeout
+            )
+        except Exception as e:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"peer_unreachable: {e}"})
+            return
+        self.send_response(st)
+        self.send_header("Content-Type", ctype or "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self._write_cors_headers()
+        self.end_headers()
+        self.wfile.write(raw)
+        self.wfile.flush()
+
+    def _proxy_peer_sse(self, upstream_path: str) -> None:
+        if not PEER_ACP_URL:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "peer_not_configured"}, close=True)
+            return
+        host, port = _parse_loopback_url(PEER_ACP_URL)
+        conn = http.client.HTTPConnection(host, port, timeout=5.0)
+        try:
+            conn.request(
+                "GET",
+                upstream_path,
+                headers={
+                    "Authorization": f"Bearer {TOKEN}",
+                    "Accept": "text/event-stream",
+                },
+            )
+            resp = conn.getresponse()
+            if resp.status != HTTPStatus.OK:
+                raw = resp.read()
+                ctype = resp.getheader("Content-Type", "application/json; charset=utf-8")
+                self.send_response(resp.status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self._write_cors_headers()
+                self.close_connection = True
+                self.end_headers()
+                self.wfile.write(raw)
+                self.wfile.flush()
+                return
+            if conn.sock is not None:
+                conn.sock.settimeout(35.0)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self._write_cors_headers()
+            self.end_headers()
+            self.close_connection = True
+            while True:
+                try:
+                    line = resp.readline()
+                except (TimeoutError, OSError) as te:
+                    if isinstance(te, TimeoutError) or "timed out" in str(te).lower():
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        continue
+                    break
+                if not line:
+                    break
+                self.wfile.write(line)
+                if line in (b"\n", b"\r\n"):
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            if not getattr(self, "_headers_buffer", None):
+                try:
+                    self._send_json(
+                        HTTPStatus.BAD_GATEWAY,
+                        {"error": f"peer_sse_unreachable: {e}"},
+                        close=True,
+                    )
+                except Exception:
+                    pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _is_authorized(self, allow_cookie: bool = False) -> bool:
         if not TOKEN:
@@ -2111,7 +2222,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         self.wfile.write(body)
@@ -2123,6 +2234,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache, no-store")
         self.send_header("Connection", "close")
         self.send_header("X-Accel-Buffering", "no")
+        self._write_cors_headers()
         self.end_headers()
         self.close_connection = True
 
@@ -2216,9 +2328,9 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
             HTTPStatus.NO_CONTENT,
             {
                 "Allow": "GET, POST, DELETE, OPTIONS",
-                "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-                "Access-Control-Allow-Headers": "Authorization, X-API-Key, Content-Type, Accept",
+                "Access-Control-Max-Age": "600",
             },
+            force_cors=True,
         )
 
     def do_GET(self) -> None:
@@ -2266,8 +2378,33 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/javascript; charset=utf-8")
             self.send_header("Content-Length", str(len(USAGE_VIEW_JS_BYTES)))
             self.send_header("Cache-Control", "no-cache")
+            self._write_cors_headers()
             self.end_headers()
             self.wfile.write(USAGE_VIEW_JS_BYTES)
+            return
+        if PEER_PUBLIC_BASE and path.startswith(PEER_PUBLIC_BASE + "/api/"):
+            if not self._is_authorized(allow_cookie=True):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, close=True)
+                return
+            sub_path = path[len(PEER_PUBLIC_BASE) :]
+            if sub_path == "/api/jobs":
+                self._proxy_peer_json("GET", "/api/jobs", timeout=10.0)
+                return
+            if sub_path.startswith("/api/jobs/"):
+                jid = sub_path[len("/api/jobs/") :].strip()
+                if not RE_JOB_ID.match(jid):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_job_id"})
+                    return
+                self._proxy_peer_json("GET", f"/api/jobs/{jid}", timeout=10.0)
+                return
+            if sub_path == "/api/quota":
+                up = "/api/quota" + (f"?{parsed.query}" if parsed.query else "")
+                self._proxy_peer_json("GET", up, timeout=35.0)
+                return
+            if sub_path == "/api/events":
+                self._proxy_peer_sse("/api/events")
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             return
         if path == "/api/usage":
             if not self._is_authorized(allow_cookie=True):
@@ -2327,6 +2464,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
                 self.send_header("Content-Length", str(len(csv_bytes)))
                 self.send_header("Cache-Control", "no-store")
+                self._write_cors_headers()
                 self.end_headers()
                 self.wfile.write(csv_bytes)
                 return
@@ -2379,8 +2517,14 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 return
             qs = urllib.parse.parse_qs(parsed.query)
             want_refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+            cached_only = (qs.get("cached") or ["0"])[0] in ("1", "true", "yes")
             if want_refresh:
                 snap = _refresh_quota_sync(force=True)
+            elif cached_only:
+                snap = _quota_snapshot()
+                if not snap.get("fetched_at") and not snap.get("loading"):
+                    _trigger_quota_refresh_async(force=False)
+                    snap = _quota_snapshot()
             else:
                 _trigger_quota_refresh_async(force=False)
                 snap = _quota_snapshot()
@@ -2665,6 +2809,12 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 {"ok": True},
                 {"Set-Cookie": self._watch_cookie_header(clear=True)},
             )
+            return
+        if PEER_PUBLIC_BASE and path == PEER_PUBLIC_BASE + "/api/quota/refresh":
+            if not self._is_authorized(allow_cookie=True):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, close=True)
+                return
+            self._proxy_peer_json("POST", "/api/quota/refresh", body=b"{}", timeout=35.0)
             return
         if path == "/api/quota/refresh":
             if not self._is_authorized(allow_cookie=True):
