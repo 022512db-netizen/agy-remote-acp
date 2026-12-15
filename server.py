@@ -2344,7 +2344,9 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 return
             if conn.sock is not None:
-                conn.sock.settimeout(35.0)
+                # Upstream _stream_watch_events emits `: ping` every 15s; never reuse
+                # an HTTPResponse/BufferedReader after a socket timeout (can spin-loop).
+                conn.sock.settimeout(45.0)
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache, no-store")
@@ -2353,21 +2355,14 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
             self._write_cors_headers()
             self.end_headers()
             self.close_connection = True
-            while True:
-                try:
-                    line = resp.readline()
-                except (TimeoutError, OSError) as te:
-                    if isinstance(te, TimeoutError) or "timed out" in str(te).lower():
-                        self.wfile.write(b": ping\n\n")
-                        self.wfile.flush()
-                        continue
-                    break
+            while not resp.isclosed():
+                line = resp.readline()
                 if not line:
                     break
                 self.wfile.write(line)
                 if line in (b"\n", b"\r\n"):
                     self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
         except Exception as e:
             if not getattr(self, "_headers_buffer", None):

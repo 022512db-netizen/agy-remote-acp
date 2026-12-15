@@ -445,6 +445,11 @@ class TestMagpiePluginIntegration(unittest.TestCase):
         self.assertIn("/_magpie/service/", dash)
         self.assertIn("createAuthEventSource", dash)
 
+        # Guard against spin-looping HTTPResponse.readline() after TimeoutError in _proxy_peer_sse
+        srv_src = (ROOT / "server.py").read_text(encoding="utf-8")
+        sse_fn = srv_src.split("def _proxy_peer_sse", 1)[1].split("def _is_authorized", 1)[0]
+        self.assertNotIn("continue", sse_fn)
+
     def test_cors_single_header_and_cached_quota_and_peer_proxy(self) -> None:
         import http.client
         import threading
