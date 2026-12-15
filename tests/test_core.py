@@ -110,6 +110,8 @@ class TestToolFilteringAndPrettifying(unittest.TestCase):
         sess.cond = threading.Condition(threading.RLock())
         sess.thought_burst_chars = {}
         sess.thought_burst_capped = set()
+        sess.thought_has_emitted = set()
+        sess.thought_needs_sep = set()
         sess.suppressed_tool_ids = set()
         sess.pretty_tool_titles = {}
 
@@ -160,7 +162,9 @@ class TestToolFilteringAndPrettifying(unittest.TestCase):
         out_edit = json.loads(sess._filter_outgoing_rpc(edit_call) or "{}")
         self.assertEqual(out_edit["params"]["update"]["title"], "修改 main.py")
 
-        # Thought burst cap trims verbose drafts and drops tail chunks until reset
+        # Default (-1): full thought stream passes through without truncation,
+        # and inserts paragraph separation after a suppressed readonly tool call
+        self.assertEqual(srv.ACP_THOUGHT_MAX_CHARS, -1)
         long_thought = json.dumps({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -172,13 +176,45 @@ class TestToolFilteringAndPrettifying(unittest.TestCase):
                 },
             },
         })
-        trimmed_raw = sess._filter_outgoing_rpc(long_thought)
-        assert trimmed_raw is not None
-        trimmed_txt = json.loads(trimmed_raw)["params"]["update"]["content"]["text"]
-        self.assertTrue(trimmed_txt.endswith("…"))
-        self.assertLessEqual(len(trimmed_txt), srv.ACP_THOUGHT_MAX_CHARS + 1)
-        # Subsequent chunk in same burst is dropped
-        self.assertIsNone(sess._filter_outgoing_rpc(long_thought))
+        full_raw_1 = sess._filter_outgoing_rpc(long_thought)
+        self.assertEqual(full_raw_1, long_thought)
+        full_raw_2 = sess._filter_outgoing_rpc(long_thought)
+        self.assertEqual(full_raw_2, long_thought)
+
+        # Suppressed readonly tool between two thought bursts triggers clean paragraph break
+        self.assertIsNone(sess._filter_outgoing_rpc(noisy_call))
+        self.assertIsNone(sess._filter_outgoing_rpc(noisy_upd))
+        next_thought = json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "Next step."},
+                },
+            },
+        })
+        sep_raw = sess._filter_outgoing_rpc(next_thought)
+        assert sep_raw is not None
+        self.assertEqual(json.loads(sep_raw)["params"]["update"]["content"]["text"], "\n\nNext step.")
+
+        # Explicit positive cap still trims verbose drafts and drops tail chunks until reset
+        old_cap = srv.ACP_THOUGHT_MAX_CHARS
+        try:
+            srv.ACP_THOUGHT_MAX_CHARS = 220
+            sess.thought_burst_chars.clear()
+            sess.thought_burst_capped.clear()
+            sess.thought_has_emitted.clear()
+            sess.thought_needs_sep.clear()
+            trimmed_raw = sess._filter_outgoing_rpc(long_thought)
+            assert trimmed_raw is not None
+            trimmed_txt = json.loads(trimmed_raw)["params"]["update"]["content"]["text"]
+            self.assertTrue(trimmed_txt.endswith("…"))
+            self.assertLessEqual(len(trimmed_txt), 221)
+            self.assertIsNone(sess._filter_outgoing_rpc(long_thought))
+        finally:
+            srv.ACP_THOUGHT_MAX_CHARS = old_cap
 
 
 class TestActiveNodeLockPersistence(unittest.TestCase):

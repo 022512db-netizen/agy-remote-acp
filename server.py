@@ -64,7 +64,8 @@ WORK_ACP_SCRIPT_PATH = os.environ.get("AGY_WORK_ACP_SCRIPT", os.path.join(_BASE_
 MAX_ACP_SESSIONS = max(1, int(os.environ.get("AGY_MAX_ACP_SESSIONS", "3")))
 ACP_IDLE_TIMEOUT_SEC = max(120, int(os.environ.get("AGY_ACP_IDLE_TIMEOUT_SEC", "1800")))
 ACP_ORPHAN_TIMEOUT_SEC = max(30, int(os.environ.get("AGY_ACP_ORPHAN_TIMEOUT_SEC", "75")))
-ACP_THOUGHT_MAX_CHARS = int(os.environ.get("AGY_ACP_THOUGHT_MAX_CHARS", "220"))
+# -1: forward full thought stream unmodified (default); 0: hide thought chunks; >0: cap each burst to N chars
+ACP_THOUGHT_MAX_CHARS = int(os.environ.get("AGY_ACP_THOUGHT_MAX_CHARS", "-1"))
 # compact: hide internal .gemini files & noisy readonly exploration in client UI, keep & prettify edits/commands
 # all: forward all tool calls unmodified; none: hide all tool calls in client UI (dashboard still logs everything)
 ACP_TOOL_MODE = os.environ.get("AGY_ACP_TOOL_MODE", "compact").strip().lower() or "compact"
@@ -1403,6 +1404,8 @@ class ACPSession:
         self.tool_call_steps: dict[tuple[str, str], tuple[str, float]] = {}  # (job_id, tc_id) -> (base_line, t0_mono)
         self.thought_burst_chars: dict[str, int] = {}  # acp_session_id -> forwarded chars in current thought burst
         self.thought_burst_capped: set[str] = set()
+        self.thought_has_emitted: set[str] = set()
+        self.thought_needs_sep: set[str] = set()
         self.suppressed_tool_ids: set[str] = set()
         self.pretty_tool_titles: dict[str, str] = {}
 
@@ -1689,20 +1692,30 @@ class ACPSession:
                 self.thought_burst_chars[sid] = 0
                 self.thought_burst_capped.discard(sid)
             if ACP_TOOL_MODE == "all":
+                with self.cond:
+                    self.thought_has_emitted.discard(sid)
+                    self.thought_needs_sep.discard(sid)
                 return raw_json
             tc_id = str(upd.get("toolCallId") or upd.get("id") or "")
             if ACP_TOOL_MODE == "none":
-                if tc_id:
-                    with self.cond:
+                with self.cond:
+                    if tc_id:
                         self.suppressed_tool_ids.add(tc_id)
+                    if sid in self.thought_has_emitted:
+                        self.thought_needs_sep.add(sid)
                 return None
             # compact mode: suppress internal .gemini files & noisy readonly lookups, prettify kept actions
             tname, tparams, target_path = _inspect_acp_tool_update(upd)
             if _is_noisy_tool_for_client(tname, target_path, upd):
-                if tc_id:
-                    with self.cond:
+                with self.cond:
+                    if tc_id:
                         self.suppressed_tool_ids.add(tc_id)
+                    if sid in self.thought_has_emitted:
+                        self.thought_needs_sep.add(sid)
                 return None
+            with self.cond:
+                self.thought_has_emitted.discard(sid)
+                self.thought_needs_sep.discard(sid)
             pretty = _prettify_tool_title(tname, tparams, target_path, str(upd.get("title") or ""))
             if tc_id and pretty:
                 with self.cond:
@@ -1752,35 +1765,58 @@ class ACPSession:
             with self.cond:
                 self.thought_burst_chars[sid] = 0
                 self.thought_burst_capped.discard(sid)
+                self.thought_has_emitted.discard(sid)
+                self.thought_needs_sep.discard(sid)
             return raw_json
 
-        # 3. Thought stream burst trimming
+        # 3. Thought stream forwarding (default: full stream without truncation; optional burst cap)
         if utype != "agent_thought_chunk":
-            return raw_json
-        if ACP_THOUGHT_MAX_CHARS < 0:
             return raw_json
         if ACP_THOUGHT_MAX_CHARS == 0:
             return None
         content = upd.get("content")
         if not isinstance(content, dict) or not isinstance(content.get("text"), str):
-            return None
+            return raw_json if ACP_THOUGHT_MAX_CHARS < 0 else None
         delta = content["text"]
         if not delta:
-            return None
+            return raw_json if ACP_THOUGHT_MAX_CHARS < 0 else None
+        if ACP_THOUGHT_MAX_CHARS < 0:
+            with self.cond:
+                need_sep = sid in self.thought_needs_sep
+                self.thought_needs_sep.discard(sid)
+                self.thought_has_emitted.add(sid)
+            if not need_sep or delta.startswith("\n"):
+                return raw_json
+            new_obj = dict(obj)
+            new_params = dict(params)
+            new_upd = dict(upd)
+            new_content = dict(content)
+            new_content["text"] = "\n\n" + delta
+            new_upd["content"] = new_content
+            new_params["update"] = new_upd
+            new_obj["params"] = new_params
+            return json.dumps(new_obj, ensure_ascii=False, separators=(",", ":"))
         with self.cond:
             if sid in self.thought_burst_capped:
                 return None
+            need_sep = sid in self.thought_needs_sep
+            self.thought_needs_sep.discard(sid)
             used = self.thought_burst_chars.get(sid, 0)
             rem = ACP_THOUGHT_MAX_CHARS - used
             if rem <= 0:
                 self.thought_burst_capped.add(sid)
                 return None
+            self.thought_has_emitted.add(sid)
+            prefix = "\n\n" if (need_sep and not delta.startswith("\n")) else ""
             if len(delta) <= rem:
                 self.thought_burst_chars[sid] = used + len(delta)
-                return raw_json
-            trimmed = delta[:rem].rstrip() + "…"
-            self.thought_burst_chars[sid] = ACP_THOUGHT_MAX_CHARS
-            self.thought_burst_capped.add(sid)
+                if not prefix:
+                    return raw_json
+                trimmed = prefix + delta
+            else:
+                trimmed = prefix + delta[:rem].rstrip() + "…"
+                self.thought_burst_chars[sid] = ACP_THOUGHT_MAX_CHARS
+                self.thought_burst_capped.add(sid)
         new_obj = dict(obj)
         new_params = dict(params)
         new_upd = dict(upd)
@@ -1899,6 +1935,8 @@ class ACPSession:
             with self.cond:
                 self.thought_burst_chars[sid] = 0
                 self.thought_burst_capped.discard(sid)
+                self.thought_has_emitted.discard(sid)
+                self.thought_needs_sep.discard(sid)
 
             # Whenever running across hosts (remote client cwd remapped) or without native ACP fs,
             # attach Work-PC bridge context once per session so T3 Code / Alma / Zed all reach the real project

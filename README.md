@@ -73,7 +73,7 @@ flowchart LR
 
 ### 4. 面向 ACP 客户端的协议级降噪与美化
 在真实高强度开发任务中，官方 `agy acp` 单轮可能输出上万字英文思考草稿与数十条零碎读文件/内部缓存事件。服务端在透传给客户端前内置了两项完全协议安全、可配置的降噪机制（**不影响后台模型深度思考，监控页仍完整保留全量步骤**）：
-- **思考流按段限长（`AGY_ACP_THOUGHT_MAX_CHARS=220`）**：每段连续思考仅向客户端保留开头最精华的 220 字思路（末尾收尾为 `…`），遇到调工具或进入新一轮自动重置，既能看清模型在想什么，又砍掉 80%+ 刷屏草稿；设 `0` 可彻底静默思考，设 `-1` 恢复全量。
+- **思考流默认完整实时输出（`AGY_ACP_THOUGHT_MAX_CHARS=-1`）**：默认原样流式透传模型思考过程（中间经过静默只读工具时自动分段避免粘行），让客户端可实时看到长思考进展而不像卡死；如需精简可手动设为正数（如 `220`）按段限长，或设 `0` 彻底隐藏思考。
 - **工具噪音按 `toolCallId` 成对过滤 + 中文短标题（`AGY_ACP_TOOL_MODE=compact`）**：
   - 成对静默远端 `.gemini/antigravity-cli/` 内部文件读取与零碎只读探索工具（`workpc_read_file` / `list_dir` / `grep` / `find_files` / `status`），绝不发送孤儿 `tool_call_update`；
   - 保留真正修改代码、写入文件、执行命令的关键步骤，并自动将 `MCP Tool workpc_edit_file` 等丑陋标题改写为 **`修改 App.vue`**、**`写入 Main.java`**、**`执行 git status -s`**。
@@ -175,7 +175,7 @@ magpie plugin options /path/to/agy-remote-acp/magpie-plugin '{"port":8920,"token
 | `AGY_MCP_HOST` / `AGY_MCP_PORT` | `127.0.0.1` / `8920` | 监听地址与端口（建议仅监听回环由 Caddy 反代） |
 | `AGY_MCP_TOKEN` | 必填（>=24 字符） | Bearer 与监控台登录访问密钥 |
 | `AGY_BIN` | `~/.local/bin/agy` | 未修改的官方 `agy` 可执行文件路径 |
-| `AGY_ACP_THOUGHT_MAX_CHARS` | `220` | 每段思考发给客户端的最大字数（`0`=隐藏，`-1`=全量） |
+| `AGY_ACP_THOUGHT_MAX_CHARS` | `-1` | 每段思考发给客户端的最大字数（`-1`=完整透传不截断，`0`=隐藏，正数=按字数截断） |
 | `AGY_ACP_TOOL_MODE` | `compact` | 发给客户端的工具事件模式（`compact` / `all` / `none`） |
 | `AGY_MAX_ACP_SESSIONS` | `3` | 单节点最大并发 ACP 会话数 |
 | `AGY_ACP_IDLE_TIMEOUT_SEC` | `1800` | 空闲 ACP 会话自动回收秒数 |
