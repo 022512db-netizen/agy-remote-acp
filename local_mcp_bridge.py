@@ -17,18 +17,24 @@ from typing import Any
 
 BRIDGE_BASE = os.environ.get("AGY_LOCAL_BRIDGE_URL", "http://127.0.0.1:8920").rstrip("/")
 
+MACHINE_PROP = {
+    "type": "string",
+    "description": "Target machine ID/alias/hostname when multiple authorized machines are online (check `workpc_status`). Optional when only one machine is online.",
+}
+
 TOOLS_SPEC = [
     {
         "name": "workpc_status",
-        "description": "Check whether the user's local work PC bridge is online, its OS, allowed project root directory, and whether shell command execution is enabled.",
+        "description": "List all online authorized machines connected via work_bridge.py, including each machine's ID, OS, allowed project root, terminal shell, and whether shell execution is enabled.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "workpc_list_dir",
-        "description": "List files and subdirectories inside the user's local work PC project root.",
+        "description": "List files and subdirectories inside an authorized machine's project root.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "machine": MACHINE_PROP,
                 "path": {"type": "string", "default": ".", "description": "Relative path inside project root."},
                 "depth": {"type": "integer", "default": 2, "minimum": 1, "maximum": 5, "description": "Directory traversal depth."},
                 "max_entries": {"type": "integer", "default": 200, "minimum": 10, "maximum": 500},
@@ -38,10 +44,11 @@ TOOLS_SPEC = [
     },
     {
         "name": "workpc_find_files",
-        "description": "Find files matching a glob pattern or filename substring inside the user's local work PC project.",
+        "description": "Find files matching a glob pattern or filename substring inside an authorized machine's project.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "machine": MACHINE_PROP,
                 "pattern": {"type": "string", "default": "*", "description": "Glob pattern (e.g. '*.py', '*Service*.java') or filename substring."},
                 "path": {"type": "string", "default": ".", "description": "Relative subdirectory to search."},
                 "max_results": {"type": "integer", "default": 100, "minimum": 1, "maximum": 300},
@@ -51,10 +58,11 @@ TOOLS_SPEC = [
     },
     {
         "name": "workpc_grep",
-        "description": "Search text or regular expression across files inside the user's local work PC project.",
+        "description": "Search text or regular expression across files inside an authorized machine's project.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "machine": MACHINE_PROP,
                 "pattern": {"type": "string", "description": "Text or regex pattern to search."},
                 "path": {"type": "string", "default": ".", "description": "Relative file or directory inside project root."},
                 "regex": {"type": "boolean", "default": False, "description": "Interpret pattern as regex."},
@@ -68,10 +76,11 @@ TOOLS_SPEC = [
     },
     {
         "name": "workpc_read_file",
-        "description": "Read a text file from the user's local work PC project with line numbers.",
+        "description": "Read a text file from an authorized machine's project with line numbers.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "machine": MACHINE_PROP,
                 "path": {"type": "string", "description": "Relative path inside project root."},
                 "start_line": {"type": "integer", "default": 1, "minimum": 1},
                 "end_line": {"type": "integer", "default": 300, "minimum": 1},
@@ -82,10 +91,11 @@ TOOLS_SPEC = [
     },
     {
         "name": "workpc_edit_file",
-        "description": "Edit an existing file in the user's local work PC project by exact string replacement. By default fails if target matches 0 or multiple times unless replace_all=true.",
+        "description": "Edit an existing file on an authorized machine by exact string replacement. By default fails if target matches 0 or multiple times unless replace_all=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "machine": MACHINE_PROP,
                 "path": {"type": "string", "description": "Relative path inside project root."},
                 "target": {"type": "string", "description": "Exact existing text block to replace."},
                 "replacement": {"type": "string", "description": "Replacement text block."},
@@ -97,10 +107,11 @@ TOOLS_SPEC = [
     },
     {
         "name": "workpc_write_file",
-        "description": "Create, overwrite, or append to a file inside the user's local work PC project.",
+        "description": "Create, overwrite, or append to a file inside an authorized machine's project.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "machine": MACHINE_PROP,
                 "path": {"type": "string", "description": "Relative path inside project root."},
                 "content": {"type": "string", "description": "Full text content to write."},
                 "overwrite": {"type": "boolean", "default": True},
@@ -112,10 +123,11 @@ TOOLS_SPEC = [
     },
     {
         "name": "workpc_run_command",
-        "description": "Run a shell command inside the user's local work PC project directory (for builds, tests, git status/diff, linters, etc.). Executes directly in the bridge's configured shell (Git Bash on Windows when available — write clean POSIX bash commands directly and DO NOT wrap commands in PowerShell/pwsh/cmd).",
+        "description": "Run a shell command inside an authorized machine's project directory (for builds, tests, git status/diff, linters, etc.). Executes directly in the machine's configured shell (Bash/Git Bash when available — write clean POSIX bash commands directly and DO NOT wrap commands in PowerShell/pwsh/cmd).",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "machine": MACHINE_PROP,
                 "command": {"type": "string", "description": "Shell command to execute (prefer clean POSIX bash syntax when bridge shell is git-bash/bash)."},
                 "cwd": {"type": "string", "default": ".", "description": "Relative working directory inside project root."},
                 "timeout_sec": {"type": "integer", "default": 60, "minimum": 5, "maximum": 300},
@@ -132,18 +144,38 @@ def call_local_status() -> tuple[bool, str]:
         with urllib.request.urlopen(f"{BRIDGE_BASE}/api/bridge/status", timeout=10) as r:
             d = json.loads(r.read().decode("utf-8"))
         if not d.get("online"):
-            return True, "工作电脑桥接当前未在线（请先在工作电脑运行 work_bridge.py）。"
+            return True, "当前没有任何在线的授权机器（请在目标电脑运行 work_bridge.py）。"
+        machines = d.get("machines") if isinstance(d.get("machines"), list) else []
+        if not machines:
+            machines = [
+                {
+                    "machine_id": d.get("hostname") or "default",
+                    "hostname": d.get("hostname"),
+                    "os": d.get("os"),
+                    "root": d.get("root"),
+                    "allow_exec": d.get("allow_exec"),
+                    "shell": d.get("shell") or "default",
+                    "last_seen_ago": d.get("last_seen_ago"),
+                }
+            ]
         return (
             True,
             json.dumps(
                 {
                     "online": True,
-                    "hostname": d.get("hostname"),
-                    "os": d.get("os"),
-                    "project_root": d.get("root"),
-                    "shell_exec_enabled": d.get("allow_exec"),
-                    "shell": d.get("shell") or "default",
-                    "last_seen_ago_sec": d.get("last_seen_ago"),
+                    "online_count": len(machines),
+                    "machines": [
+                        {
+                            "machine": m.get("machine_id") or m.get("hostname"),
+                            "hostname": m.get("hostname"),
+                            "os": m.get("os"),
+                            "project_root": m.get("root"),
+                            "shell_exec_enabled": m.get("allow_exec"),
+                            "shell": m.get("shell") or "default",
+                            "last_seen_ago_sec": m.get("last_seen_ago"),
+                        }
+                        for m in machines
+                    ],
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -162,7 +194,11 @@ def call_local_bridge(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
             timeout_s = min(310.0, max(15.0, float(args.get("timeout_sec", 60)) + 15.0))
         except (TypeError, ValueError):
             timeout_s = 90.0
-    payload = json.dumps({"tool": tool, "args": args, "timeout": timeout_s}, ensure_ascii=False).encode("utf-8")
+    target_machine = str(args.get("machine") or "").strip() if isinstance(args, dict) else ""
+    payload = json.dumps(
+        {"tool": tool, "args": args, "machine": target_machine, "timeout": timeout_s},
+        ensure_ascii=False,
+    ).encode("utf-8")
     req = urllib.request.Request(
         f"{BRIDGE_BASE}/api/bridge/call",
         data=payload,

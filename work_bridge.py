@@ -591,6 +591,7 @@ def handle_call_async(
 def main() -> None:
     ap = argparse.ArgumentParser(description="工作电脑本地开发工具桥接脚本（连接远端 Antigravity ACP 服务）")
     ap.add_argument("--root", default=".", help="允许远端反重力读写的本地项目根目录（默认当前目录）")
+    ap.add_argument("--name", default=os.environ.get("AGY_BRIDGE_NAME", ""), help="本机别名（多台机器同时在线时用于区分，例如 mac / win-office，默认自动取主机名）")
     ap.add_argument("--url", default=os.environ.get("AGY_MCP_URL", DEFAULT_SERVER), help="远端服务地址（或环境变量 AGY_MCP_URL，如 https://agy.example.com）")
     ap.add_argument("--token", default=os.environ.get("AGY_MCP_TOKEN", ""), help="访问密钥（推荐放环境变量 AGY_MCP_TOKEN）")
     ap.add_argument("--no-exec", action="store_true", help="仅允许文件读写与搜索，禁用远程执行本地命令")
@@ -627,10 +628,12 @@ def main() -> None:
 
     bridge_id = uuid.uuid4().hex[:12]
     hostname = socket.gethostname()
+    machine_name = (args.name or "").strip() or (hostname[:-6] if hostname.lower().endswith(".local") else hostname)
     os_name = f"{platform.system()} {platform.release()}".strip()
 
     log("=" * 56)
-    log(f"Antigravity 工作电脑本地工具桥已启动")
+    log(f"Antigravity 多机本地工具桥已启动")
+    log(f"  机器标识   : {machine_name} (host={hostname})")
     log(f"  服务端地址 : {base_url}")
     log(f"  授权根目录 : {root}")
     log(f"  命令执行   : {'开启（可通过 --no-exec 关闭）' if allow_exec else '已禁用（仅文件读写/搜索）'}")
@@ -641,6 +644,7 @@ def main() -> None:
 
     query = urllib.parse.urlencode(
         {
+            "name": machine_name,
             "host": hostname,
             "os": os_name,
             "root": str(root),

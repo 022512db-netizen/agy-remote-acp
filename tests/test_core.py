@@ -523,5 +523,82 @@ class TestMagpiePluginIntegration(unittest.TestCase):
             srv.PEER_PUBLIC_BASE = old_base
 
 
+class TestMultiMachineBridgePool(unittest.TestCase):
+    def test_multi_machine_routing_guards_and_cwd_guessing(self) -> None:
+        now = 1000.0
+        m_win = {
+            "key": "win-work",
+            "machine_id": "WIN-WORK",
+            "alias": "",
+            "hostname": "WIN-WORK",
+            "os": "Windows 10",
+            "root": r"E:\workspace\demo",
+            "allow_exec": True,
+            "shell": "git-bash",
+            "first_seen": now - 20,
+            "last_seen": now,
+            "queue": [],
+        }
+        m_mac = {
+            "key": "mac",
+            "machine_id": "mac",
+            "alias": "mac",
+            "hostname": "MyMac.local",
+            "os": "Darwin 27.2.0",
+            "root": "/Users/dev/project",
+            "allow_exec": True,
+            "shell": "bash",
+            "first_seen": now - 10,
+            "last_seen": now,
+            "queue": [],
+        }
+        online = [m_win, m_mac]
+
+        # 1. Ambiguous call without `machine` must be refused with clear online list
+        chosen, _, err = srv._resolve_target_machine_locked(online, "", {"path": "README.md"})
+        self.assertIsNone(chosen)
+        self.assertIn("WIN-WORK", err)
+        self.assertIn("mac", err)
+
+        # 2. Explicit machine alias/OS fuzzy match routes cleanly and strips `machine` arg
+        chosen, cargs, err = srv._resolve_target_machine_locked(online, "mac", {"machine": "mac", "path": "a.py"})
+        self.assertEqual(err, "")
+        self.assertIs(chosen, m_mac)
+        self.assertEqual(cargs, {"path": "a.py"})
+
+        chosen_w, _, err_w = srv._resolve_target_machine_locked(online, "windows", {"path": "b.py"})
+        self.assertEqual(err_w, "")
+        self.assertIs(chosen_w, m_win)
+
+        # 3. Unambiguous absolute path inside a machine's root auto-routes and relativizes
+        chosen_p, cargs_p, err_p = srv._resolve_target_machine_locked(
+            online, "", {"path": "/Users/dev/project/src/app.ts"}
+        )
+        self.assertEqual(err_p, "")
+        self.assertIs(chosen_p, m_mac)
+        self.assertEqual(cargs_p["path"], "src/app.ts")
+
+        # 4. Single-machine fallback works without specifying `machine`
+        chosen_s, _, err_s = srv._resolve_target_machine_locked([m_mac], "", {"path": "README.md"})
+        self.assertEqual(err_s, "")
+        self.assertIs(chosen_s, m_mac)
+
+        # 5. Session cwd guessing picks right default machine
+        self.assertIs(srv._guess_machine_for_cwd(online, "/Users/dev/other"), m_mac)
+        self.assertIs(srv._guess_machine_for_cwd(online, r"E:\workspace\demo\sub"), m_win)
+
+        # 6. Multi-machine prompt prefix is stripped cleanly from dashboard preview
+        multi_prefix = (
+            "[Work-PC Bridges Online (2 machines) | session_default_machine=mac]\n"
+            "Authorized machines connected via the `workpc` MCP server:\n"
+            "  - machine=WIN-WORK | os=Windows 10 | root=E:\\workspace\\demo | shell=git-bash | shell_exec=enabled\n"
+            "  - machine=mac | os=Darwin 27.2.0 | root=/Users/dev/project | shell=bash | shell_exec=enabled\n"
+            "For any task involving inspecting, searching, editing, creating files, or running commands "
+            "on the user's authorized machines, ALWAYS use the `workpc_*` MCP tools instead of the empty remote workspace.\n\n"
+            "对比两台机器配置"
+        )
+        self.assertEqual(srv._clean_prompt_preview(multi_prefix), "对比两台机器配置")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -182,19 +182,12 @@ def _collect_usage_records(include_peer: bool = True, force_refresh: bool = Fals
         records.extend(peer_recs)
     return records
 
-# Remote Work-PC Reverse MCP Bridge state (long-polling over standard HTTPS)
+# Remote Multi-Machine Reverse MCP Bridge Pool (long-polling over standard HTTPS)
 BRIDGE_COND = threading.Condition()
 BRIDGE_ONLINE_TTL_SEC = 40.0
-BRIDGE_INFO: dict[str, Any] = {
-    "bridge_id": "",
-    "hostname": "",
-    "os": "",
-    "root": "",
-    "allow_exec": False,
-    "shell": "",
-    "last_seen": 0.0,
-}
-BRIDGE_QUEUE: list[dict[str, Any]] = []
+BRIDGE_GC_TTL_SEC = 600.0
+# Maps lowercase machine key -> {machine_id, alias, bridge_id, hostname, os, root, allow_exec, shell, last_seen, queue}
+BRIDGE_MACHINES: dict[str, dict[str, Any]] = {}
 BRIDGE_CALLS: dict[str, dict[str, Any]] = {}
 
 # Remote headless ACP (Agent Client Protocol) sessions managed over pure HTTPS
@@ -316,6 +309,100 @@ _BRIDGE_PROXY_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _clean_machine_id(alias: str, hostname: str, bridge_id: str) -> str:
+    raw = (alias or "").strip()
+    if not raw:
+        raw = (hostname or "").strip()
+        if raw.lower().endswith(".local"):
+            raw = raw[:-6]
+    if not raw:
+        raw = f"machine-{(bridge_id or 'default')[:8]}"
+    return raw[:64]
+
+
+def _serialize_machine_locked(m: dict[str, Any], now: float) -> dict[str, Any]:
+    last_seen = float(m.get("last_seen") or 0.0)
+    return {
+        "machine_id": m.get("machine_id", ""),
+        "alias": m.get("alias", ""),
+        "hostname": m.get("hostname", ""),
+        "os": m.get("os", ""),
+        "root": m.get("root", ""),
+        "allow_exec": bool(m.get("allow_exec", False)),
+        "shell": m.get("shell", ""),
+        "last_seen_ago": round(max(0.0, now - last_seen), 1) if last_seen > 0 else None,
+    }
+
+
+def _online_machines_locked(now: float) -> list[dict[str, Any]]:
+    stale = [
+        k
+        for k, m in BRIDGE_MACHINES.items()
+        if now - float(m.get("last_seen") or 0.0) > BRIDGE_GC_TTL_SEC and not m.get("queue")
+    ]
+    for k in stale:
+        BRIDGE_MACHINES.pop(k, None)
+    online = [
+        m
+        for m in BRIDGE_MACHINES.values()
+        if float(m.get("last_seen") or 0.0) > 0 and (now - float(m.get("last_seen") or 0.0)) <= BRIDGE_ONLINE_TTL_SEC
+    ]
+    online.sort(key=lambda m: (float(m.get("first_seen") or 0.0), str(m.get("machine_id") or "").lower()))
+    return online
+
+
+def _norm_path_for_match(p: str) -> str:
+    s = (p or "").strip().replace("\\", "/")
+    while len(s) > 1 and s.endswith("/"):
+        s = s[:-1]
+    return s
+
+
+def _path_matches_root(path_val: str, root_val: str) -> str | None:
+    """If absolute path_val falls inside root_val, return relative POSIX path; else None."""
+    p = _norm_path_for_match(path_val)
+    r = _norm_path_for_match(root_val)
+    if not p or not r:
+        return None
+    is_win_root = len(r) >= 2 and r[1] == ":"
+    if is_win_root:
+        pl, rl = p.lower(), r.lower()
+        if pl == rl:
+            return "."
+        if pl.startswith(rl + "/"):
+            return p[len(r) + 1 :]
+        return None
+    if p == r:
+        return "."
+    if p.startswith(r + "/"):
+        return p[len(r) + 1 :]
+    return None
+
+
+def _guess_machine_for_cwd(machines: list[dict[str, Any]], client_cwd: str) -> dict[str, Any] | None:
+    if not machines:
+        return None
+    if len(machines) == 1:
+        return machines[0]
+    cwd = (client_cwd or "").strip()
+    if not cwd:
+        return None
+    for m in machines:
+        if _path_matches_root(cwd, str(m.get("root") or "")) is not None:
+            return m
+    is_posix_cwd = cwd.startswith("/")
+    is_win_cwd = len(cwd) >= 2 and cwd[1] == ":"
+    if is_posix_cwd:
+        cands = [m for m in machines if not str(m.get("os") or "").lower().startswith("windows")]
+        if len(cands) == 1:
+            return cands[0]
+    elif is_win_cwd:
+        cands = [m for m in machines if str(m.get("os") or "").lower().startswith("windows")]
+        if len(cands) == 1:
+            return cands[0]
+    return None
+
+
 def _bridge_status_snapshot() -> dict[str, Any]:
     now = time.time()
     if BRIDGE_STATUS_URL:
@@ -335,6 +422,8 @@ def _bridge_status_snapshot() -> dict[str, Any]:
                 return dict(cached_data)
         return {
             "online": False,
+            "online_count": 0,
+            "machines": [],
             "hostname": "",
             "os": "",
             "root": "",
@@ -343,42 +432,132 @@ def _bridge_status_snapshot() -> dict[str, Any]:
             "last_seen_ago": None,
         }
     with BRIDGE_COND:
-        last_seen = float(BRIDGE_INFO.get("last_seen") or 0.0)
-        online = last_seen > 0 and (now - last_seen) <= BRIDGE_ONLINE_TTL_SEC
+        online_list = _online_machines_locked(now)
+        machines = [_serialize_machine_locked(m, now) for m in online_list]
+        primary = machines[0] if machines else None
         return {
-            "online": online,
-            "hostname": BRIDGE_INFO.get("hostname", "") if online else "",
-            "os": BRIDGE_INFO.get("os", "") if online else "",
-            "root": BRIDGE_INFO.get("root", "") if online else "",
-            "allow_exec": bool(BRIDGE_INFO.get("allow_exec", False)) if online else False,
-            "shell": BRIDGE_INFO.get("shell", "") if online else "",
-            "last_seen_ago": round(max(0.0, now - last_seen), 1) if last_seen > 0 else None,
+            "online": bool(machines),
+            "online_count": len(machines),
+            "machines": machines,
+            "hostname": primary["hostname"] if primary else "",
+            "os": primary["os"] if primary else "",
+            "root": primary["root"] if primary else "",
+            "allow_exec": bool(primary["allow_exec"]) if primary else False,
+            "shell": primary["shell"] if primary else "",
+            "last_seen_ago": primary["last_seen_ago"] if primary else None,
         }
 
 
-def _dispatch_bridge_call(tool: str, args: dict[str, Any], timeout_sec: float = 120.0) -> tuple[bool, str]:
+def _resolve_target_machine_locked(
+    online: list[dict[str, Any]],
+    target_machine: str,
+    args: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any], str]:
+    if not online:
+        return None, args, "当前没有任何在线的授权机器。请先在目标电脑运行 work_bridge.py 授权目录后重试。"
+
+    clean_args = {k: v for k, v in args.items() if k != "machine"}
+    req_m = (target_machine or "").strip()
+
+    if req_m:
+        ql = req_m.lower()
+        exact = [
+            m
+            for m in online
+            if ql in (
+                str(m.get("machine_id") or "").lower(),
+                str(m.get("alias") or "").lower(),
+                str(m.get("hostname") or "").lower(),
+            )
+        ]
+        if len(exact) == 1:
+            return exact[0], clean_args, ""
+        fuzzy = [
+            m
+            for m in online
+            if ql in str(m.get("machine_id") or "").lower()
+            or ql in str(m.get("hostname") or "").lower()
+            or ql in str(m.get("os") or "").lower()
+            or (ql in ("mac", "macos", "osx") and "darwin" in str(m.get("os") or "").lower())
+            or (ql in ("win", "windows") and "windows" in str(m.get("os") or "").lower())
+        ]
+        if len(fuzzy) == 1:
+            return fuzzy[0], clean_args, ""
+        avail = "；".join(
+            f"`{m['machine_id']}` ({m['os']}, root={m['root']})" for m in online
+        )
+        if len(fuzzy) > 1:
+            return None, clean_args, f"目标机器 `{req_m}` 匹配到多台在线机器，请指定更精确的名称。当前在线：{avail}"
+        return None, clean_args, f"未找到名为 `{req_m}` 的在线授权机器。当前在线：{avail}"
+
+    if len(online) == 1:
+        return online[0], clean_args, ""
+
+    for path_key in ("path", "cwd"):
+        pv = clean_args.get(path_key)
+        if isinstance(pv, str) and pv.strip():
+            hits: list[tuple[dict[str, Any], str]] = []
+            for m in online:
+                rel = _path_matches_root(pv, str(m.get("root") or ""))
+                if rel is not None:
+                    hits.append((m, rel))
+            if len(hits) == 1:
+                chosen, rel_path = hits[0]
+                adjusted = dict(clean_args)
+                adjusted[path_key] = rel_path
+                return chosen, adjusted, ""
+
+    avail = "\n".join(
+        f"- machine=`{m['machine_id']}` | os={m['os']} | root={m['root']} | shell={m.get('shell') or 'default'} | exec={'on' if m.get('allow_exec') else 'off'}"
+        for m in online
+    )
+    return (
+        None,
+        clean_args,
+        f"当前有 {len(online)} 台授权机器同时在线，为避免误操作，请传 `machine` 参数明确指定目标机器：\n{avail}",
+    )
+
+
+def _dispatch_bridge_call(
+    tool: str,
+    args: dict[str, Any],
+    timeout_sec: float = 120.0,
+    target_machine: str = "",
+) -> tuple[bool, str]:
     now = time.time()
     call_id = uuid.uuid4().hex[:16]
     ev = threading.Event()
-    entry: dict[str, Any] = {"event": ev, "ok": False, "output": "", "created_at": now}
+    req_machine = str(target_machine or (args.get("machine") if isinstance(args, dict) else "") or "").strip()
 
     with BRIDGE_COND:
-        last_seen = float(BRIDGE_INFO.get("last_seen") or 0.0)
-        if last_seen <= 0 or (now - last_seen) > BRIDGE_ONLINE_TTL_SEC:
-            return False, "工作电脑桥接脚本当前未在线。请先在工作电脑运行 work_bridge.py 后重试。"
-        if tool == "workpc_run_command" and not BRIDGE_INFO.get("allow_exec", False):
-            return False, "工作电脑当前未开启命令执行权限（启动 work_bridge.py 时未启用 --allow-exec）。"
+        online = _online_machines_locked(now)
+        target, clean_args, err_msg = _resolve_target_machine_locked(online, req_machine, args if isinstance(args, dict) else {})
+        if target is None:
+            return False, err_msg
+        if tool == "workpc_run_command" and not target.get("allow_exec", False):
+            return False, f"机器 `{target['machine_id']}` 当前未开启命令执行权限（启动 work_bridge.py 时启用了 --no-exec）。"
+        mkey = str(target["key"])
+        mid = str(target["machine_id"])
+        entry: dict[str, Any] = {
+            "event": ev,
+            "ok": False,
+            "output": "",
+            "created_at": now,
+            "machine_key": mkey,
+            "machine_id": mid,
+        }
         BRIDGE_CALLS[call_id] = entry
-        BRIDGE_QUEUE.append({"call_id": call_id, "tool": tool, "args": args})
+        target["queue"].append({"call_id": call_id, "tool": tool, "args": clean_args})
         BRIDGE_COND.notify_all()
 
     done = ev.wait(timeout=timeout_sec)
     with BRIDGE_COND:
         BRIDGE_CALLS.pop(call_id, None)
         if not done:
-            # Remove if still unpicked
-            BRIDGE_QUEUE[:] = [c for c in BRIDGE_QUEUE if c.get("call_id") != call_id]
-            return False, f"等待工作电脑执行 `{tool}` 超时（>{int(timeout_sec)}s），请检查工作电脑脚本是否仍在运行。"
+            m = BRIDGE_MACHINES.get(mkey)
+            if m and isinstance(m.get("queue"), list):
+                m["queue"][:] = [c for c in m["queue"] if c.get("call_id") != call_id]
+            return False, f"等待机器 `{mid}` 执行 `{tool}` 超时（>{int(timeout_sec)}s），请检查该机器的 work_bridge.py 是否仍在运行。"
         return bool(entry["ok"]), str(entry["output"])
 
 
@@ -1057,7 +1236,7 @@ def _clean_prompt_preview(raw_text: str, max_len: int = 80) -> str:
         return ""
     txt = re.sub(r"^<USER_REQUEST>\s*", "", txt)
     txt = re.sub(r"\s*</USER_REQUEST>[\s\S]*$", "", txt)
-    txt = re.sub(r"^\[Work-PC Bridge Online[^\]]*\][\s\S]*?empty remote workspace\.\s*", "", txt, flags=re.I)
+    txt = re.sub(r"^\[Work-PC Bridges? Online[^\]]*\][\s\S]*?empty remote workspace\.\s*", "", txt, flags=re.I)
 
     # 1. Alma main-session system wrapper: real user text follows [Message sent-at: ...]
     if "System: LANGUAGE RULE" in txt[:300] or "[Message sent-at:" in txt:
@@ -1732,29 +1911,55 @@ class ACPSession:
                 cur_effort = self.session_efforts.get(sid)
             if (not has_fs or cwd_remapped) and sid and not already_hinted:
                 bridge_snap = _bridge_status_snapshot()
+                online_machines = bridge_snap.get("machines") if isinstance(bridge_snap.get("machines"), list) else []
                 if bridge_snap.get("online") and isinstance(params.get("prompt"), list):
-                    exec_note = "enabled" if bridge_snap.get("allow_exec") else "disabled"
-                    shell_name = str(bridge_snap.get("shell") or "").strip()
-                    shell_note = f" | shell={shell_name}" if shell_name else ""
                     cwd_note = f" | client_cwd={client_cwd}" if client_cwd else ""
-                    if shell_name in ("git-bash", "bash"):
-                        shell_guidance = (
-                            " `workpc_run_command` executes directly in GNU Bash (`bash -c`, UTF-8, MSYS_NO_PATHCONV=1): "
-                            "write clean POSIX bash commands directly (e.g. `git`, `grep`, `sed`, `awk`, `python`, pipes, `&&`, forward slashes like `E:/path`) "
-                            "and DO NOT wrap commands in `powershell`, `pwsh`, or `cmd /c`."
+                    if len(online_machines) > 1:
+                        guessed = _guess_machine_for_cwd(online_machines, client_cwd)
+                        default_note = f" | session_default_machine={guessed['machine_id']}" if guessed else ""
+                        lines = []
+                        for m in online_machines:
+                            m_exec = "enabled" if m.get("allow_exec") else "disabled"
+                            m_shell = str(m.get("shell") or "default").strip()
+                            lines.append(
+                                f"  - machine={m['machine_id']} | os={m['os']} | root={m['root']} | shell={m_shell} | shell_exec={m_exec}"
+                            )
+                        machines_block = "\n".join(lines)
+                        prefix_text = (
+                            f"[Work-PC Bridges Online ({len(online_machines)} machines){default_note}{cwd_note}]\n"
+                            f"Authorized machines connected via the `workpc` MCP server:\n{machines_block}\n"
+                            "Tools: `workpc_status`, `workpc_list_dir`, `workpc_find_files`, `workpc_grep`, "
+                            "`workpc_read_file`, `workpc_edit_file`, `workpc_write_file`, `workpc_run_command`. "
+                            "Pass `machine=\"<machine_id>\"` on any `workpc_*` call to target a specific machine "
+                            "(you may access any authorized online machine as needed; prefer `session_default_machine` when working on this session's local project). "
+                            "For Windows git-bash/bash machines, write clean POSIX bash commands directly and DO NOT wrap commands in PowerShell/cmd. "
+                            "For any task involving inspecting, searching, editing, creating files, or running commands "
+                            "on the user's authorized machines, ALWAYS use the `workpc_*` MCP tools instead of the empty remote workspace.\n\n"
                         )
                     else:
-                        shell_guidance = ""
-                    prefix_text = (
-                        f"[Work-PC Bridge Online | host={bridge_snap['hostname']} | os={bridge_snap['os']} "
-                        f"| project_root={bridge_snap['root']}{cwd_note} | shell_exec={exec_note}{shell_note}]\n"
-                        "You are connected to the user's local work computer via the `workpc` MCP server "
-                        "(`workpc_status`, `workpc_list_dir`, `workpc_find_files`, `workpc_grep`, "
-                        "`workpc_read_file`, `workpc_edit_file`, `workpc_write_file`, `workpc_run_command`)."
-                        f"{shell_guidance} "
-                        "For any task involving inspecting, searching, editing, creating files, or running commands "
-                        "on the user's local project, ALWAYS use the `workpc_*` MCP tools instead of the empty remote workspace.\n\n"
-                    )
+                        m0 = online_machines[0] if online_machines else bridge_snap
+                        exec_note = "enabled" if m0.get("allow_exec") else "disabled"
+                        shell_name = str(m0.get("shell") or "").strip()
+                        shell_note = f" | shell={shell_name}" if shell_name else ""
+                        m_label = str(m0.get("machine_id") or m0.get("hostname") or "")
+                        if shell_name in ("git-bash", "bash"):
+                            shell_guidance = (
+                                " `workpc_run_command` executes directly in GNU Bash (`bash -c`, UTF-8, MSYS_NO_PATHCONV=1): "
+                                "write clean POSIX bash commands directly (e.g. `git`, `grep`, `sed`, `awk`, `python`, pipes, `&&`, forward slashes) "
+                                "and DO NOT wrap commands in `powershell`, `pwsh`, or `cmd /c`."
+                            )
+                        else:
+                            shell_guidance = ""
+                        prefix_text = (
+                            f"[Work-PC Bridge Online | machine={m_label} | host={m0.get('hostname', '')} | os={m0.get('os', '')} "
+                            f"| project_root={m0.get('root', '')}{cwd_note} | shell_exec={exec_note}{shell_note}]\n"
+                            "You are connected to the user's local work computer via the `workpc` MCP server "
+                            "(`workpc_status`, `workpc_list_dir`, `workpc_find_files`, `workpc_grep`, "
+                            "`workpc_read_file`, `workpc_edit_file`, `workpc_write_file`, `workpc_run_command`)."
+                            f"{shell_guidance} "
+                            "For any task involving inspecting, searching, editing, creating files, or running commands "
+                            "on the user's local project, ALWAYS use the `workpc_*` MCP tools instead of the empty remote workspace.\n\n"
+                        )
                     out_msg = dict(msg)
                     new_params = dict(params)
                     new_prompt = list(params["prompt"])
@@ -2794,6 +2999,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, close=True)
                 return
             qs = urllib.parse.parse_qs(parsed.query)
+            alias_name = (qs.get("name") or [""])[0][:64].strip()
             host_name = (qs.get("host") or [""])[0][:80]
             os_name = (qs.get("os") or [""])[0][:40]
             root_dir = (qs.get("root") or [""])[0][:260]
@@ -2805,50 +3011,82 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
             except ValueError:
                 wait_s = 25.0
 
+            machine_id = _clean_machine_id(alias_name, host_name, bridge_id)
+            mkey = machine_id.lower()
+            now_ts = time.time()
             was_online = False
             meta_changed = False
             with BRIDGE_COND:
-                prev_last = float(BRIDGE_INFO.get("last_seen") or 0.0)
-                was_online = prev_last > 0 and (time.time() - prev_last) <= BRIDGE_ONLINE_TTL_SEC
-                if (
-                    BRIDGE_INFO.get("hostname") != host_name
-                    or BRIDGE_INFO.get("root") != root_dir
-                    or BRIDGE_INFO.get("allow_exec") != allow_exec
-                    or BRIDGE_INFO.get("shell") != shell_name
-                    or BRIDGE_INFO.get("bridge_id") != bridge_id
-                ):
-                    meta_changed = True
-                BRIDGE_INFO.update(
-                    {
+                m = BRIDGE_MACHINES.get(mkey)
+                if m is None:
+                    m = {
+                        "key": mkey,
+                        "machine_id": machine_id,
+                        "alias": alias_name,
                         "bridge_id": bridge_id,
                         "hostname": host_name,
                         "os": os_name,
                         "root": root_dir,
                         "allow_exec": allow_exec,
                         "shell": shell_name,
-                        "last_seen": time.time(),
+                        "first_seen": now_ts,
+                        "last_seen": now_ts,
+                        "queue": [],
                     }
-                )
+                    BRIDGE_MACHINES[mkey] = m
+                    meta_changed = True
+                else:
+                    prev_last = float(m.get("last_seen") or 0.0)
+                    was_online = prev_last > 0 and (now_ts - prev_last) <= BRIDGE_ONLINE_TTL_SEC
+                    if (
+                        m.get("machine_id") != machine_id
+                        or m.get("hostname") != host_name
+                        or m.get("root") != root_dir
+                        or m.get("allow_exec") != allow_exec
+                        or m.get("shell") != shell_name
+                        or m.get("bridge_id") != bridge_id
+                    ):
+                        meta_changed = True
+                    m.update(
+                        {
+                            "machine_id": machine_id,
+                            "alias": alias_name,
+                            "bridge_id": bridge_id,
+                            "hostname": host_name,
+                            "os": os_name,
+                            "root": root_dir,
+                            "allow_exec": allow_exec,
+                            "shell": shell_name,
+                            "last_seen": now_ts,
+                        }
+                    )
                 if meta_changed:
                     BRIDGE_COND.notify_all()
             if not was_online or meta_changed:
-                log(f"workpc bridge connected os={os_name} shell={shell_name or 'default'} allow_exec={allow_exec}")
+                log(
+                    f"workpc bridge connected machine={machine_id} os={os_name} "
+                    f"shell={shell_name or 'default'} allow_exec={allow_exec}"
+                )
                 _notify_watchers()
 
             deadline = time.monotonic() + wait_s
             item = None
             with BRIDGE_COND:
-                while not BRIDGE_QUEUE:
-                    if bridge_id and BRIDGE_INFO.get("bridge_id") != bridge_id:
+                while True:
+                    cur = BRIDGE_MACHINES.get(mkey)
+                    if cur is None:
+                        break
+                    if bridge_id and cur.get("bridge_id") != bridge_id:
+                        break
+                    if cur["queue"]:
+                        item = cur["queue"].pop(0)
+                        cur["last_seen"] = time.time()
                         break
                     rem = deadline - time.monotonic()
                     if rem <= 0:
+                        cur["last_seen"] = time.time()
                         break
                     BRIDGE_COND.wait(timeout=rem)
-                if BRIDGE_QUEUE and (not bridge_id or BRIDGE_INFO.get("bridge_id") == bridge_id):
-                    item = BRIDGE_QUEUE.pop(0)
-                if not bridge_id or BRIDGE_INFO.get("bridge_id") == bridge_id:
-                    BRIDGE_INFO["last_seen"] = time.time()
 
             if item is None:
                 self._send_empty(HTTPStatus.NO_CONTENT)
@@ -3197,9 +3435,11 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"}, close=True)
                 return
             with BRIDGE_COND:
-                BRIDGE_INFO["last_seen"] = time.time()
                 entry = BRIDGE_CALLS.get(call_id)
                 if entry is not None:
+                    m = BRIDGE_MACHINES.get(str(entry.get("machine_key") or ""))
+                    if m is not None:
+                        m["last_seen"] = time.time()
                     entry["ok"] = ok_val
                     entry["output"] = out_val
                     entry["event"].set()
@@ -3218,12 +3458,18 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 body = json.loads(raw.decode("utf-8"))
                 tool = str(body.get("tool", "")).strip()
                 targs = body.get("args") if isinstance(body.get("args"), dict) else {}
+                target_machine = str(body.get("machine") or targs.get("machine") or "").strip()
                 timeout_s = max(5.0, min(310.0, float(body.get("timeout", 120.0))))
             except Exception:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"}, close=True)
                 return
-            log(f"bridge call tool={tool}")
-            ok_val, out_val = _dispatch_bridge_call(tool, targs, timeout_sec=timeout_s)
+            log(f"bridge call tool={tool}" + (f" machine={target_machine}" if target_machine else ""))
+            ok_val, out_val = _dispatch_bridge_call(
+                tool,
+                targs,
+                timeout_sec=timeout_s,
+                target_machine=target_machine,
+            )
             self._send_json(HTTPStatus.OK, {"ok": ok_val, "output": out_val})
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"}, close=True)

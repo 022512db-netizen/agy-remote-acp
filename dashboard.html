@@ -669,7 +669,7 @@
         <button class="view-switch-btn" data-view="usage" type="button">用量统计</button>
       </div>
       <span id="connPill" class="pill hidden"><span class="dot"></span><span id="connText">连接中</span></span>
-      <span id="bridgePill" class="pill hidden"><span class="dot"></span><span id="bridgeText">工作机未连接</span></span>
+      <span id="bridgePill" class="pill hidden"><span class="dot"></span><span id="bridgeText">授权机器未连接</span></span>
       <span id="acpPill" class="pill live hidden"><span class="dot"></span><span id="acpText">ACP 在线</span></span>
       <span id="activePill" class="pill hidden">0 / 3 运行中</span>
     </div>
@@ -1376,15 +1376,27 @@
           if (b && b.online) { br = b; break; }
           if (!br && b) br = b;
         }
-        if (br && br.online) {
-          const shortRoot = (br.root || "").split(/[\\/]/).filter(Boolean).slice(-1)[0] || br.hostname || "已连接";
+        const machines = (br && Array.isArray(br.machines) && br.machines.length)
+          ? br.machines
+          : ((br && br.online) ? [br] : []);
+        if (machines.length > 1) {
+          const names = machines.map(m => m.machine_id || m.hostname || "未知").join(", ");
           bridgePill.className = "pill live";
-          bridgeText.textContent = `工作机在线 · ${shortRoot}`;
-          bridgePill.title = `${br.hostname || ""} (${br.os || ""}) | ${br.root || ""} | 命令执行: ${br.allow_exec ? "开" : "关"}${br.shell ? " | 终端: " + br.shell : ""}`;
+          bridgeText.textContent = `${machines.length} 台机器在线 · ${names}`;
+          bridgePill.title = machines.map(m =>
+            `${m.machine_id || m.hostname || ""} (${m.os || ""}) | ${m.root || ""} | 命令: ${m.allow_exec ? "开" : "关"}${m.shell ? " | " + m.shell : ""}`
+          ).join("\n");
+        } else if (machines.length === 1) {
+          const m = machines[0];
+          const shortRoot = (m.root || "").split(/[\\/]/).filter(Boolean).slice(-1)[0] || m.machine_id || m.hostname || "已连接";
+          const mTag = m.machine_id || m.hostname || "";
+          bridgePill.className = "pill live";
+          bridgeText.textContent = mTag ? `机器在线 · ${mTag} (${shortRoot})` : `机器在线 · ${shortRoot}`;
+          bridgePill.title = `${mTag} (${m.os || ""}) | ${m.root || ""} | 命令执行: ${m.allow_exec ? "开" : "关"}${m.shell ? " | 终端: " + m.shell : ""}`;
         } else {
           bridgePill.className = "pill";
-          bridgeText.textContent = "工作机未连接";
-          bridgePill.title = "在本地开发机运行 work_bridge.py 后即可让远端 Antigravity 读写本地项目";
+          bridgeText.textContent = "授权机器未连接";
+          bridgePill.title = "在任意开发机运行 work_bridge.py 授权目录后，即可让远端 Antigravity 同时调用多台机器工具";
         }
 
         for (const n of nodes) renderNodeQuota(n);

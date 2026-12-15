@@ -65,9 +65,9 @@ flowchart LR
   - **无头命令行子代理模式（`-p` / `--session` / `--json`）**；
   - **基础模型与思考强度分离配置**（`--model` + `--effort`），兼容官方 `session/set_config_option`。
 
-### 3. 反向工作机本地代码桥（`work_bridge.py`）
-- 工作电脑无需开端口、无需内网穿透，运行单文件 `work_bridge.py` 主动向服务端发起 HTTPS 长轮询；
-- 所有读写、搜索、编辑与命令执行**严格锁定在 `--root` 指定目录内**（防 `../` 与符号链接越界），支持 `--no-exec` 禁用远程命令仅保留只读/改文件；
+### 3. 反向多机器本地代码桥（`work_bridge.py`）
+- **多机并发在线、各自独立授权**：任意多台开发机（如 Windows 工作机 + macOS 笔记本 + Linux 机）无需开端口、无需内网穿透，只要持有访问密钥运行单文件 `work_bridge.py --name <别名> --root <授权目录>`，即可同时在线互不顶掉（兼容旧版未传 `--name` 的客户端）；
+- **逐机沙箱隔离与防误操作路由**：每台机器独立锁定自己的 `--root` 授权目录（防 `../` 与符号链接越界）与 `--no-exec` 命令开关；远端模型通过 `workpc_status` 查看全部在线机器，并通过各 `workpc_*` 工具的 `machine` 参数精准路由；多台机器同时在线且漏传 `machine` 时，仅当绝对路径前缀能唯一命中某台机器时自动路由，否则拒绝盲猜并列出在线机器清单防改错电脑；
 - **默认优先使用 Git Bash / GNU Bash（`--shell auto`）**：Windows 下自动探测 Git for Windows 的 `usr\bin\bash.exe`（自动跳过 WSL 占位程序，开启 `UTF-8` 与 `MSYS_NO_PATHCONV=1` 防路径乱转），彻底告别慢且易踩转义坑的 PowerShell/cmd，并自动通知远端模型直写 POSIX Bash 命令；
 - 内置跨机路径兜底：当客户端传来 Windows 盘符路径（如 `E:\workspace\app`）时，服务端自动兜底为远端安全工作区并告知 `agy` 通过 `workpc_*` 操作真实本地代码，避免误读远端空目录。
 
@@ -138,13 +138,16 @@ python3 work_acp.py --model gemini-4-neon --effort xhigh -p "检查当前项目�
 python3 work_acp.py --model gemini-4-carbon --effort high --json -p "总结架构风险"
 ```
 
-#### 方式 C：启动工作电脑本地代码读写桥（可选）
+#### 方式 C：启动本机代码读写桥（支持多台机器同时在线）
 ```bash
+# 在任意一台或多台需要授权的电脑上分别运行（用 --name 区分机器名，默认取本机主机名）
 python3 work_bridge.py \
   --url https://agy.example.com \
   --token "<你的访问密钥>" \
+  --name "mac" \
   --root "/path/to/your/project"
-# 若仅允许读写搜索、禁止远端执行本地命令，请追加 --no-exec
+# 另一台电脑可同时运行（例如 --name "win-work" --root "E:\workspace\app"），互不顶掉；
+# 若某台机器仅允许读写搜索、禁止远端执行本地命令，请追加 --no-exec
 ```
 
 ---
