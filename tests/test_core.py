@@ -685,6 +685,12 @@ class TestMagpieDualNodeSync(unittest.TestCase):
                 rows = dict(mcon.execute("SELECT conversation_id, title FROM conversation_summaries").fetchall())
                 mcon.close()
                 self.assertEqual(rows, {cid1: "主节点会话", cid2: "二号节点会话"})
+
+                # Guard against shutil.copy2 clobbering destination POSIX default ACLs via source xattrs
+                import inspect
+                src_copy_fn = inspect.getsource(srv._file_atomic_copy)
+                self.assertIn("shutil.copyfile", src_copy_fn)
+                self.assertNotIn("shutil.copy2", src_copy_fn)
             finally:
                 if old_home is None:
                     os.environ.pop("HOME", None)

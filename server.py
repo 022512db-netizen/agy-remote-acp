@@ -1080,7 +1080,8 @@ def _sqlite_atomic_copy(src_path: str, dst_path: str) -> None:
 def _file_atomic_copy(src_path: str, dst_path: str) -> None:
     tmp_path = f"{dst_path}.tmp.{os.getpid()}"
     try:
-        shutil.copy2(src_path, tmp_path)
+        # Use copyfile (not copy2) so destination directory's POSIX default ACLs are never overwritten by source xattrs
+        shutil.copyfile(src_path, tmp_path)
         os.chmod(tmp_path, 0o640)
         os.replace(tmp_path, dst_path)
     finally:
