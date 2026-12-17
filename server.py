@@ -55,6 +55,9 @@ if PEER_NODE_ID:
 AGY_BIN = os.environ.get("AGY_BIN", os.path.join(_HOME_DIR, ".local", "bin", "agy"))
 WORKSPACE_DIR = os.environ.get("AGY_WORKSPACE_DIR", os.path.join(_HOME_DIR, "workspace"))
 MAGPIE_SESSIONS_DIR = os.environ.get("AGY_MAGPIE_SESSIONS_DIR", "").strip()
+PEER_MAGPIE_SESSIONS_DIRS = [
+    p.strip() for p in os.environ.get("AGY_PEER_MAGPIE_SESSIONS_DIR", "").split(os.pathsep) if p.strip()
+]
 DASHBOARD_HTML_PATH = os.environ.get("AGY_DASHBOARD_HTML", os.path.join(_BASE_DIR, "dashboard.html"))
 USAGE_VIEW_JS_PATH = os.environ.get("AGY_USAGE_VIEW_JS", os.path.join(_BASE_DIR, "usage_view.js"))
 AGY_CLI_DIR = os.environ.get("AGY_CLI_DIR", os.path.join(_HOME_DIR, ".gemini", "antigravity-cli"))
@@ -1105,13 +1108,106 @@ def _db_effective_sig(db_path: str) -> tuple[float, int]:
     return mtime, size
 
 
+def _open_sqlite_readonly(path: str, immutable: bool = False) -> sqlite3.Connection:
+    q = "mode=ro&immutable=1" if immutable else "mode=ro"
+    try:
+        return sqlite3.connect(f"file:{path}?{q}", uri=True, timeout=5.0)
+    except sqlite3.OperationalError:
+        alt = "mode=ro" if immutable else "mode=ro&immutable=1"
+        return sqlite3.connect(f"file:{path}?{alt}", uri=True, timeout=5.0)
+
+
+def _sqlite_merge_summaries(src_entries: list[tuple[str, bool]], dst_path: str) -> None:
+    """Atomically merge multiple nodes' conversation_summaries.db into one single-file DELETE-mode DB."""
+    if not src_entries:
+        return
+    if len(src_entries) == 1:
+        sp, is_peer = src_entries[0]
+        if is_peer:
+            _file_atomic_copy(sp, dst_path)
+        else:
+            _sqlite_atomic_copy(sp, dst_path)
+        return
+    tmp_path = f"{dst_path}.tmp.{os.getpid()}"
+    try:
+        first_path, first_peer = src_entries[0]
+        src0 = _open_sqlite_readonly(first_path, immutable=first_peer)
+        try:
+            dst = sqlite3.connect(tmp_path, timeout=5.0)
+            try:
+                src0.backup(dst)
+                dst.execute("PRAGMA journal_mode=DELETE")
+                dst.commit()
+            finally:
+                dst.close()
+        finally:
+            src0.close()
+
+        dst = sqlite3.connect(tmp_path, timeout=5.0)
+        try:
+            dst_tables = {
+                r[0] for r in dst.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            for extra_path, extra_peer in src_entries[1:]:
+                try:
+                    scon = _open_sqlite_readonly(extra_path, immutable=extra_peer)
+                except Exception as exc:
+                    log(f"magpie summary merge skipped {extra_path}: {type(exc).__name__}")
+                    continue
+                try:
+                    src_tables = {
+                        r[0] for r in scon.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                    }
+                    for tbl in ("conversation_summaries", "conversation_parents"):
+                        if tbl not in dst_tables or tbl not in src_tables:
+                            continue
+                        dcols = [r[1] for r in dst.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
+                        scols = {r[1] for r in scon.execute(f'PRAGMA table_info("{tbl}")').fetchall()}
+                        common = [c for c in dcols if c in scols]
+                        if not common:
+                            continue
+                        col_sql = ", ".join(f'"{c}"' for c in common)
+                        ph_sql = ", ".join("?" for _ in common)
+                        cur = scon.execute(f'SELECT {col_sql} FROM "{tbl}"')
+                        ins_sql = f'INSERT OR REPLACE INTO "{tbl}" ({col_sql}) VALUES ({ph_sql})'
+                        while True:
+                            batch = cur.fetchmany(200)
+                            if not batch:
+                                break
+                            dst.executemany(ins_sql, batch)
+                finally:
+                    scon.close()
+            dst.commit()
+        finally:
+            dst.close()
+        os.chmod(tmp_path, 0o640)
+        os.replace(tmp_path, dst_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def sync_sessions_for_magpie() -> None:
     """Safely mirror ONLY read-only conversation stats (never OAuth tokens/state) for Magpie usage stats."""
     if not MAGPIE_SESSIONS_DIR:
         return
     home = os.environ.get("HOME", "/var/lib/agy-mcp")
-    src_root = os.path.join(home, ".gemini", "antigravity-cli")
-    if not os.path.isdir(src_root):
+    local_root = os.path.join(home, ".gemini", "antigravity-cli")
+    dst_real = os.path.realpath(MAGPIE_SESSIONS_DIR)
+    src_roots: list[tuple[str, bool]] = []
+    seen_roots: set[str] = set()
+    for root_dir, is_peer in [(local_root, False)] + [(p, True) for p in PEER_MAGPIE_SESSIONS_DIRS]:
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        rp = os.path.realpath(root_dir)
+        if rp == dst_real or rp in seen_roots:
+            continue
+        seen_roots.add(rp)
+        src_roots.append((root_dir, is_peer))
+    if not src_roots:
         return
     with SYNC_LOCK:
         try:
@@ -1123,19 +1219,35 @@ def sync_sessions_for_magpie() -> None:
             os.chmod(conv_dst, 0o750)
             os.chmod(brain_dst, 0o750)
 
-            # 1. conversation_summaries.db (track .db + -wal)
-            sum_src = os.path.join(src_root, "conversation_summaries.db")
+            # 1. conversation_summaries.db (merge all nodes cleanly without overwriting each other)
             sum_dst = os.path.join(MAGPIE_SESSIONS_DIR, "conversation_summaries.db")
-            if os.path.isfile(sum_src):
-                sig = _db_effective_sig(sum_src)
-                if not os.path.isfile(sum_dst) or SYNC_SIGNATURES.get(sum_src) != sig:
-                    _sqlite_atomic_copy(sum_src, sum_dst)
-                    os.utime(sum_dst, (sig[0], sig[0]))
-                    SYNC_SIGNATURES[sum_src] = sig
+            sum_entries: list[tuple[str, bool]] = []
+            sum_sigs: list[tuple[str, float, int]] = []
+            max_sum_mtime = 0.0
+            for root_dir, is_peer in src_roots:
+                sp = os.path.join(root_dir, "conversation_summaries.db")
+                if os.path.isfile(sp):
+                    try:
+                        sig = _db_effective_sig(sp)
+                        sum_entries.append((sp, is_peer))
+                        sum_sigs.append((sp, sig[0], sig[1]))
+                        if sig[0] > max_sum_mtime:
+                            max_sum_mtime = sig[0]
+                    except OSError:
+                        pass
+            if sum_entries:
+                combo_sig = tuple(sum_sigs)
+                if not os.path.isfile(sum_dst) or SYNC_SIGNATURES.get("__merged_summaries__") != combo_sig:
+                    _sqlite_merge_summaries(sum_entries, sum_dst)
+                    if max_sum_mtime > 0:
+                        os.utime(sum_dst, (max_sum_mtime, max_sum_mtime))
+                    SYNC_SIGNATURES["__merged_summaries__"] = combo_sig
 
-            # 2. conversations/*.db (incremental by .db + -wal mtime/size)
-            conv_src = os.path.join(src_root, "conversations")
-            if os.path.isdir(conv_src):
+            # 2. conversations/*.db (incremental by .db + -wal mtime/size across local + peer mirrors)
+            for root_dir, is_peer in src_roots:
+                conv_src = os.path.join(root_dir, "conversations")
+                if not os.path.isdir(conv_src):
+                    continue
                 for name in os.listdir(conv_src):
                     if not name.endswith(".db"):
                         continue
@@ -1151,15 +1263,20 @@ def sync_sessions_for_magpie() -> None:
                             if sp not in SYNC_SIGNATURES and os.stat(dp).st_mtime >= sig[0]:
                                 SYNC_SIGNATURES[sp] = sig
                                 continue
-                        _sqlite_atomic_copy(sp, dp)
+                        if is_peer:
+                            _file_atomic_copy(sp, dp)
+                        else:
+                            _sqlite_atomic_copy(sp, dp)
                         os.utime(dp, (sig[0], sig[0]))
                         SYNC_SIGNATURES[sp] = sig
                     except Exception as exc:
                         log(f"magpie session sync skipped {name}: {type(exc).__name__}")
 
             # 3. brain/<conv_id>/.system_generated/logs/transcript*.jsonl (incremental by mtime/size)
-            brain_src = os.path.join(src_root, "brain")
-            if os.path.isdir(brain_src):
+            for root_dir, _is_peer in src_roots:
+                brain_src = os.path.join(root_dir, "brain")
+                if not os.path.isdir(brain_src):
+                    continue
                 for conv_id in os.listdir(brain_src):
                     if not RE_CONV_ID.match(conv_id):
                         continue
@@ -1199,12 +1316,12 @@ def sync_sessions_for_magpie() -> None:
 
 
 def _periodic_magpie_sync_loop() -> None:
-    """Keep Magpie usage stats near-real-time (every 12s) while long agy jobs are still running."""
+    """Keep Magpie usage stats near-real-time (every 12s) while jobs run on this node or peer mirror."""
     while True:
         time.sleep(12.0)
         with JOBS_LOCK:
             has_active = active_job_count_locked() > 0
-        if has_active:
+        if has_active or PEER_MAGPIE_SESSIONS_DIRS:
             sync_sessions_for_magpie()
 
 

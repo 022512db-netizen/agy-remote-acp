@@ -181,6 +181,7 @@ magpie plugin options /path/to/agy-remote-acp/magpie-plugin '{"port":8920,"token
 | `AGY_ACP_IDLE_TIMEOUT_SEC` | `1800` | 空闲 ACP 会话自动回收秒数 |
 | `AGY_JOB_RETENTION_DAYS` | `14` | 历史任务持久化保留天数（最多 `AGY_MAX_STORED_JOBS=200` 条） |
 | `AGY_PEER_ACP_URL` | 空（单节点模式） | 可选对端沙箱回环地址，配置后自动启用双卡与手动单活总闸 |
+| `AGY_PEER_MAGPIE_SESSIONS_DIR` | 空 | 可选对端只读会话统计镜像目录，主节点自动合并双节点用量给 Magpie（绝不含凭证） |
 | `AGY_USAGE_USD_CNY_RATE` | `7.25` | 用量统计界面人民币参考估算汇率 |
 
 ---

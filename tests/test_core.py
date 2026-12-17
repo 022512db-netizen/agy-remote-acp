@@ -636,5 +636,65 @@ class TestMultiMachineBridgePool(unittest.TestCase):
         self.assertEqual(srv._clean_prompt_preview(multi_prefix), "对比两台机器配置")
 
 
+class TestMagpieDualNodeSync(unittest.TestCase):
+    def test_merges_primary_and_readonly_peer_sessions_without_overwriting(self) -> None:
+        import sqlite3
+
+        cid1 = "11111111-1111-4111-8111-111111111111"
+        cid2 = "22222222-2222-4222-8222-222222222222"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home1 = os.path.join(tmpdir, "home1")
+            cli1 = os.path.join(home1, ".gemini", "antigravity-cli")
+            peer_mirror = os.path.join(tmpdir, "peer_mirror")
+            dst = os.path.join(tmpdir, "magpie_out")
+
+            for base, cid, title in [(cli1, cid1, "主节点会话"), (peer_mirror, cid2, "二号节点会话")]:
+                os.makedirs(os.path.join(base, "conversations"), exist_ok=True)
+                os.makedirs(os.path.join(base, "brain", cid, ".system_generated", "logs"), exist_ok=True)
+                con = sqlite3.connect(os.path.join(base, "conversations", f"{cid}.db"))
+                con.execute("CREATE TABLE steps (idx integer PRIMARY KEY)")
+                con.execute("INSERT INTO steps VALUES (1)")
+                con.commit()
+                con.close()
+                scon = sqlite3.connect(os.path.join(base, "conversation_summaries.db"))
+                scon.execute("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text)")
+                scon.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (cid, title))
+                scon.commit()
+                scon.close()
+                with open(os.path.join(base, "brain", cid, ".system_generated", "logs", "transcript.jsonl"), "w") as f:
+                    f.write('{"step": 1}\n')
+
+            old_home = os.environ.get("HOME")
+            old_dst = srv.MAGPIE_SESSIONS_DIR
+            old_peers = list(srv.PEER_MAGPIE_SESSIONS_DIRS)
+            old_sigs = dict(srv.SYNC_SIGNATURES)
+            try:
+                os.environ["HOME"] = home1
+                srv.MAGPIE_SESSIONS_DIR = dst
+                srv.PEER_MAGPIE_SESSIONS_DIRS = [peer_mirror]
+                srv.SYNC_SIGNATURES.clear()
+                srv.sync_sessions_for_magpie()
+
+                self.assertTrue(os.path.isfile(os.path.join(dst, "conversations", f"{cid1}.db")))
+                self.assertTrue(os.path.isfile(os.path.join(dst, "conversations", f"{cid2}.db")))
+                self.assertTrue(os.path.isfile(os.path.join(dst, "brain", cid1, ".system_generated", "logs", "transcript.jsonl")))
+                self.assertTrue(os.path.isfile(os.path.join(dst, "brain", cid2, ".system_generated", "logs", "transcript.jsonl")))
+
+                mcon = sqlite3.connect(os.path.join(dst, "conversation_summaries.db"))
+                rows = dict(mcon.execute("SELECT conversation_id, title FROM conversation_summaries").fetchall())
+                mcon.close()
+                self.assertEqual(rows, {cid1: "主节点会话", cid2: "二号节点会话"})
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+                srv.MAGPIE_SESSIONS_DIR = old_dst
+                srv.PEER_MAGPIE_SESSIONS_DIRS = old_peers
+                srv.SYNC_SIGNATURES.clear()
+                srv.SYNC_SIGNATURES.update(old_sigs)
+
+
 if __name__ == "__main__":
     unittest.main()
