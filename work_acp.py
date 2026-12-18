@@ -121,13 +121,15 @@ def _parse_config_options(config_options: Any) -> tuple[set[str], str | None, st
 
 def safe_resolve(root: Path, rel: str) -> Path:
     rel_clean = (rel or ".").strip() or "."
-    p = Path(rel_clean)
-    target = p.resolve() if p.is_absolute() else (root / p).resolve()
+    p = Path(rel_clean).expanduser()
+    return p.resolve() if p.is_absolute() else (root / p).resolve()
+
+
+def _display_path(root: Path, target: Path) -> str:
     try:
-        target.relative_to(root)
+        return target.relative_to(root).as_posix()
     except ValueError:
-        raise PermissionError(f"路径越界：只允许访问项目目录 `{root}` 内部文件。")
-    return target
+        return target.as_posix()
 
 
 def read_text_smart(path: Path) -> tuple[str, str]:
@@ -319,7 +321,7 @@ def tool_list_dir(root: Path, args: dict[str, Any]) -> str:
             if len(lines) >= max_entries:
                 truncated = True
                 return
-            rel = ent.relative_to(root).as_posix()
+            rel = _display_path(root, ent)
             if ent.is_dir():
                 lines.append(f"{prefix}{rel}/")
                 walk(ent, depth + 1, prefix + "  ")
@@ -353,10 +355,7 @@ def tool_find_files(root: Path, args: dict[str, Any]) -> str:
         dirnames[:] = sorted(d for d in dirnames if d not in BRIDGE_SKIP_DIRS)
         for fn in sorted(filenames):
             full = Path(dirpath) / fn
-            try:
-                rel = full.relative_to(root).as_posix()
-            except ValueError:
-                continue
+            rel = _display_path(root, full)
             hit = (
                 fnmatch.fnmatch(fn.lower(), pat_lower) or fnmatch.fnmatch(rel.lower(), pat_lower)
                 if has_glob
@@ -391,7 +390,7 @@ def tool_grep(root: Path, args: dict[str, Any]) -> str:
             text, _ = read_text_smart(fp)
         except Exception:
             return False
-        rel = fp.relative_to(root).as_posix()
+        rel = _display_path(root, fp)
         for idx, line in enumerate(text.splitlines(), start=1):
             if rx.search(line):
                 snippet = line.rstrip()
@@ -451,7 +450,7 @@ def tool_read_file(root: Path, args: dict[str, Any]) -> str:
         out_lines.append(formatted)
         byte_count += b
 
-    rel = fp.relative_to(root).as_posix()
+    rel = _display_path(root, fp)
     actual_end = start_line + len(out_lines) - 1 if out_lines else start_line - 1
     header = f"[{rel} | lines {start_line}-{actual_end} of {total} | encoding={enc}]"
     body = "\n".join(out_lines)
@@ -483,7 +482,7 @@ def tool_edit_file(root: Path, args: dict[str, Any]) -> str:
     new_text = text.replace(target, replacement) if replace_all else text.replace(target, replacement, 1)
     write_enc = "utf-8" if enc == "utf-8-sig" else enc
     fp.write_text(new_text, encoding=write_enc)
-    rel = fp.relative_to(root).as_posix()
+    rel = _display_path(root, fp)
     replaced_n = count if replace_all else 1
     return f"已修改 {rel}（替换 {replaced_n} 处，总字符数 {len(text)} -> {len(new_text)}）。"
 
@@ -502,7 +501,7 @@ def tool_write_file(root: Path, args: dict[str, Any]) -> str:
     mode = "a" if append else "w"
     with fp.open(mode, encoding="utf-8", newline="") as f:
         f.write(content)
-    rel = fp.relative_to(root).as_posix()
+    rel = _display_path(root, fp)
     action = "追加写入" if append else "写入"
     return f"已{action} {rel}（{len(content.encode('utf-8'))} 字节）。"
 
@@ -570,7 +569,7 @@ def tool_run_command(
     if len(combined.encode("utf-8")) > MAX_CMD_OUTPUT_BYTES:
         raw_cut = combined.encode("utf-8")[:MAX_CMD_OUTPUT_BYTES].decode("utf-8", errors="ignore")
         combined = raw_cut + "\n...（输出已截断至 32KB）"
-    rel_cwd = cwd.relative_to(root).as_posix()
+    rel_cwd = _display_path(root, cwd)
     return f"[exit_code={proc.returncode} | shell={shell_name} | cwd={rel_cwd} | elapsed={elapsed}s]\n{combined or '（无输出）'}"
 
 

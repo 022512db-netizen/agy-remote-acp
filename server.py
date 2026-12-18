@@ -110,7 +110,8 @@ KEEP_ACTION_TOOLS = frozenset({
 })
 WORKPC_SCHEMA_CHEATSHEET = (
     "Direct `workpc` MCP schemas (invoke `call_mcp_tool(ServerName=\"workpc\", ToolName=..., Arguments=...)` "
-    "directly — DO NOT spend a turn calling `read_file` on `mcp/workpc/*.json` first):\n"
+    "directly — DO NOT spend a turn calling `read_file` on `mcp/workpc/*.json` first; "
+    "relative paths resolve against active `project_root`, and `~/...` or any absolute path on the trusted machine is also directly accessible):\n"
     "  - `workpc_status`: `{}`\n"
     "  - `workpc_list_dir`: `{path?=\".\", depth?=2, max_entries?=200, machine?}`\n"
     "  - `workpc_find_files`: `{pattern?=\"*\", path?=\".\", max_results?=100, machine?}`\n"

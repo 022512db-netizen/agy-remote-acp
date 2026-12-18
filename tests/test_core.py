@@ -1236,6 +1236,48 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_work_acp_trusted_machine_allows_outside_root_paths(self) -> None:
+        spec = importlib.util.spec_from_file_location("agy_work_acp_paths", ROOT / "work_acp.py")
+        assert spec and spec.loader
+        wa = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wa)
+
+        with tempfile.TemporaryDirectory() as d_root, tempfile.TemporaryDirectory() as d_other:
+            root = wa.Path(d_root).resolve()
+            other = wa.Path(d_other).resolve()
+            target_file = other / "outside.txt"
+
+            # 1. Write & edit & read an absolute path outside project root
+            ok_w, msg_w = wa.execute_tool(root, True, "workpc_write_file", {"path": str(target_file), "content": "hello world\n"})
+            self.assertTrue(ok_w, msg_w)
+            self.assertTrue(target_file.is_file())
+
+            ok_e, msg_e = wa.execute_tool(root, True, "workpc_edit_file", {"path": str(target_file), "target": "world", "replacement": "hero"})
+            self.assertTrue(ok_e, msg_e)
+
+            ok_r, msg_r = wa.execute_tool(root, True, "workpc_read_file", {"path": str(target_file)})
+            self.assertTrue(ok_r, msg_r)
+            self.assertIn("hello hero", msg_r)
+
+            # 2. list_dir / find_files / grep on outside directory also succeed cleanly
+            ok_l, msg_l = wa.execute_tool(root, True, "workpc_list_dir", {"path": str(other)})
+            self.assertTrue(ok_l, msg_l)
+            self.assertIn("outside.txt", msg_l)
+
+            ok_f, msg_f = wa.execute_tool(root, True, "workpc_find_files", {"path": str(other), "pattern": "*.txt"})
+            self.assertTrue(ok_f, msg_f)
+            self.assertIn("outside.txt", msg_f)
+
+            ok_g, msg_g = wa.execute_tool(root, True, "workpc_grep", {"path": str(other), "pattern": "hello hero"})
+            self.assertTrue(ok_g, msg_g)
+            self.assertIn("hello hero", msg_g)
+
+            # 3. Relative path inside root still displays cleanly as relative
+            ok_rel, msg_rel = wa.execute_tool(root, True, "workpc_write_file", {"path": "inside.txt", "content": "ok"})
+            self.assertTrue(ok_rel, msg_rel)
+            self.assertIn("inside.txt", msg_rel)
+            self.assertTrue((root / "inside.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

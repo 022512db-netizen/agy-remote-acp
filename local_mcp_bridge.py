@@ -39,7 +39,7 @@ TOOLS_SPEC = [
             "type": "object",
             "properties": {
                 "machine": MACHINE_PROP,
-                "path": {"type": "string", "default": ".", "description": "Relative path inside project root."},
+                "path": {"type": "string", "default": ".", "description": "Directory path (relative to active workspace, ~/..., or any absolute path on the machine)."},
                 "depth": {"type": "integer", "default": 2, "minimum": 1, "maximum": 5, "description": "Directory traversal depth."},
                 "max_entries": {"type": "integer", "default": 200, "minimum": 10, "maximum": 500},
             },
@@ -54,7 +54,7 @@ TOOLS_SPEC = [
             "properties": {
                 "machine": MACHINE_PROP,
                 "pattern": {"type": "string", "default": "*", "description": "Glob pattern (e.g. '*.py', '*Service*.java') or filename substring."},
-                "path": {"type": "string", "default": ".", "description": "Relative subdirectory to search."},
+                "path": {"type": "string", "default": ".", "description": "Subdirectory or absolute path to search."},
                 "max_results": {"type": "integer", "default": 100, "minimum": 1, "maximum": 300},
             },
             "additionalProperties": False,
@@ -68,7 +68,7 @@ TOOLS_SPEC = [
             "properties": {
                 "machine": MACHINE_PROP,
                 "pattern": {"type": "string", "description": "Text or regex pattern to search."},
-                "path": {"type": "string", "default": ".", "description": "Relative file or directory inside project root."},
+                "path": {"type": "string", "default": ".", "description": "File or directory path (relative to workspace, ~/..., or absolute path)."},
                 "regex": {"type": "boolean", "default": False, "description": "Interpret pattern as regex."},
                 "case_sensitive": {"type": "boolean", "default": False},
                 "glob": {"type": "string", "default": "", "description": "Optional filename glob filter (e.g. '*.ts', '*.java')."},
@@ -85,7 +85,7 @@ TOOLS_SPEC = [
             "type": "object",
             "properties": {
                 "machine": MACHINE_PROP,
-                "path": {"type": "string", "description": "Relative path inside project root."},
+                "path": {"type": "string", "description": "File path (relative to active workspace, ~/..., or any absolute path on the machine)."},
                 "start_line": {"type": "integer", "default": 1, "minimum": 1},
                 "end_line": {"type": "integer", "default": 300, "minimum": 1},
             },
@@ -100,7 +100,7 @@ TOOLS_SPEC = [
             "type": "object",
             "properties": {
                 "machine": MACHINE_PROP,
-                "path": {"type": "string", "description": "Relative path inside project root."},
+                "path": {"type": "string", "description": "File path (relative to active workspace, ~/..., or any absolute path on the machine)."},
                 "target": {"type": "string", "description": "Exact existing text block to replace."},
                 "replacement": {"type": "string", "description": "Replacement text block."},
                 "replace_all": {"type": "boolean", "default": False},
@@ -116,7 +116,7 @@ TOOLS_SPEC = [
             "type": "object",
             "properties": {
                 "machine": MACHINE_PROP,
-                "path": {"type": "string", "description": "Relative path inside project root."},
+                "path": {"type": "string", "description": "File path (relative to active workspace, ~/..., or any absolute path on the machine)."},
                 "content": {"type": "string", "description": "Full text content to write."},
                 "overwrite": {"type": "boolean", "default": True},
                 "append": {"type": "boolean", "default": False},
@@ -133,7 +133,7 @@ TOOLS_SPEC = [
             "properties": {
                 "machine": MACHINE_PROP,
                 "command": {"type": "string", "description": "Shell command to execute (prefer clean POSIX bash syntax when bridge shell is git-bash/bash)."},
-                "cwd": {"type": "string", "default": ".", "description": "Relative working directory inside project root."},
+                "cwd": {"type": "string", "default": ".", "description": "Working directory (relative to active workspace, ~/..., or any absolute path on the machine)."},
                 "timeout_sec": {"type": "integer", "default": 60, "minimum": 5, "maximum": 300},
             },
             "required": ["command"],
