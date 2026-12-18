@@ -370,6 +370,7 @@ def _allocate_bridge_slot_locked(base_id: str, root_dir: str, acp_id: str, now: 
 
 def _disconnect_bridges(bridge_id: str = "", acp_id: str = "") -> int:
     removed = 0
+    removed_keys: set[str] = set()
     with BRIDGE_COND:
         for k in list(BRIDGE_MACHINES.keys()):
             m = BRIDGE_MACHINES[k]
@@ -377,8 +378,15 @@ def _disconnect_bridges(bridge_id: str = "", acp_id: str = "") -> int:
             match_acp = bool(acp_id and m.get("acp_id") == acp_id)
             if match_bid or match_acp:
                 BRIDGE_MACHINES.pop(k, None)
+                removed_keys.add(k)
                 removed += 1
-        if removed:
+        if removed_keys:
+            # Fail fast any in-flight calls targeting the disconnected bridge instead of waiting 120s
+            for entry in BRIDGE_CALLS.values():
+                if entry.get("machine_key") in removed_keys and not entry["event"].is_set():
+                    entry["ok"] = False
+                    entry["output"] = f"机器 `{entry.get('machine_id') or ''}` 的临时连接已断开，请重试。"
+                    entry["event"].set()
             BRIDGE_COND.notify_all()
     if removed:
         _notify_watchers()
@@ -499,30 +507,56 @@ def _bridge_status_snapshot(fresh: bool = False) -> dict[str, Any]:
         }
 
 
+def _pick_if_equivalent_workspace(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """When multiple concurrent sessions point to the exact same host, root directory, and exec permission,
+    they are functionally equivalent — pick the freshest connection instead of raising a false ambiguity error."""
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    sigs = {
+        (
+            str(m.get("hostname") or "").strip().lower(),
+            _norm_path_for_match(str(m.get("root") or "")).lower(),
+            bool(m.get("allow_exec", False)),
+        )
+        for m in candidates
+    }
+    if len(sigs) == 1:
+        return max(candidates, key=lambda m: float(m.get("last_seen") or 0.0))
+    return None
+
+
 def _resolve_target_machine_locked(
     online: list[dict[str, Any]],
     target_machine: str,
     args: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, dict[str, Any], str]:
     if not online:
-        return None, args, "当前没有任何在线的授权机器。请先在目标电脑运行 work_bridge.py 授权目录后重试。"
+        return None, args, "当前没有任何在线的授权机器。请先在目标电脑运行 work_acp.py（或 work_bridge.py）后重试。"
 
     clean_args = {k: v for k, v in args.items() if k != "machine"}
     req_m = (target_machine or "").strip()
 
     if req_m:
         ql = req_m.lower()
-        exact = [
+        # 1. Exact machine_id match always wins (never polluted by sibling windows sharing the same hostname/alias)
+        exact_id = [m for m in online if str(m.get("machine_id") or "").lower() == ql]
+        if len(exact_id) == 1:
+            return exact_id[0], clean_args, ""
+        # 2. Exact alias / hostname match (deduplicate if all matches share the exact same host + root + exec)
+        exact_meta = [
             m
             for m in online
             if ql in (
-                str(m.get("machine_id") or "").lower(),
                 str(m.get("alias") or "").lower(),
                 str(m.get("hostname") or "").lower(),
             )
         ]
-        if len(exact) == 1:
-            return exact[0], clean_args, ""
+        chosen_meta = _pick_if_equivalent_workspace(exact_meta)
+        if chosen_meta is not None:
+            return chosen_meta, clean_args, ""
+        # 3. Fuzzy match (also deduplicate equivalent same-host/same-root windows)
         fuzzy = [
             m
             for m in online
@@ -532,13 +566,14 @@ def _resolve_target_machine_locked(
             or (ql in ("mac", "macos", "osx") and "darwin" in str(m.get("os") or "").lower())
             or (ql in ("win", "windows") and "windows" in str(m.get("os") or "").lower())
         ]
-        if len(fuzzy) == 1:
-            return fuzzy[0], clean_args, ""
+        chosen_fuzzy = _pick_if_equivalent_workspace(fuzzy)
+        if chosen_fuzzy is not None:
+            return chosen_fuzzy, clean_args, ""
         avail = "；".join(
             f"`{m['machine_id']}` ({m['os']}, root={m['root']})" for m in online
         )
-        if len(fuzzy) > 1:
-            return None, clean_args, f"目标机器 `{req_m}` 匹配到多台在线机器，请指定更精确的名称。当前在线：{avail}"
+        if len(fuzzy) > 1 or len(exact_meta) > 1:
+            return None, clean_args, f"目标机器 `{req_m}` 匹配到多台不同目录或不同电脑的在线机器，请指定更精确的名称。当前在线：{avail}"
         return None, clean_args, f"未找到名为 `{req_m}` 的在线授权机器。当前在线：{avail}"
 
     if len(online) == 1:
@@ -552,17 +587,25 @@ def _resolve_target_machine_locked(
                 rel = _path_matches_root(pv, str(m.get("root") or ""))
                 if rel is not None:
                     hits.append((m, rel))
-            if len(hits) == 1:
-                chosen, rel_path = hits[0]
-                adjusted = dict(clean_args)
-                adjusted[path_key] = rel_path
-                return chosen, adjusted, ""
+            if hits:
+                chosen_hit = _pick_if_equivalent_workspace([h[0] for h in hits])
+                if chosen_hit is not None:
+                    rel_path = next(r for hm, r in hits if hm is chosen_hit)
+                    adjusted = dict(clean_args)
+                    adjusted[path_key] = rel_path
+                    return chosen_hit, adjusted, ""
 
-    # If exactly one active per-session embedded bridge is online alongside permanent bridges,
-    # default to the requesting session's own machine when `machine` is omitted.
+    # If active per-session embedded bridges all target the same workspace (or there is only 1),
+    # default to the freshest embedded bridge when `machine` is omitted.
     ephemerals = [m for m in online if m.get("ephemeral")]
-    if len(ephemerals) == 1:
-        return ephemerals[0], clean_args, ""
+    chosen_ephem = _pick_if_equivalent_workspace(ephemerals)
+    if chosen_ephem is not None:
+        return chosen_ephem, clean_args, ""
+
+    # Also allow implicit routing if ALL online machines are equivalent (same host + root + exec)
+    chosen_all = _pick_if_equivalent_workspace(online)
+    if chosen_all is not None:
+        return chosen_all, clean_args, ""
 
     avail = "\n".join(
         f"- machine=`{m['machine_id']}` | os={m['os']} | root={m['root']} | shell={m.get('shell') or 'default'} | exec={'on' if m.get('allow_exec') else 'off'}"

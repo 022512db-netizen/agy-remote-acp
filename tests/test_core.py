@@ -826,6 +826,97 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
         self.assertEqual(err2, "")
         self.assertIs(chosen2, perm)
 
+    def test_same_host_concurrent_sessions_exact_id_and_equivalent_workspace_and_fast_fail(self) -> None:
+        import threading
+
+        now = 3000.0
+        mac_perm = {
+            "key": "mac",
+            "machine_id": "mac",
+            "alias": "mac",
+            "hostname": "Mac.local",
+            "os": "Darwin 27.2.0",
+            "root": "/Users/dev/docs",
+            "allow_exec": False,
+            "shell": "bash",
+            "ephemeral": False,
+            "first_seen": now - 500,
+            "last_seen": now - 1,
+            "queue": [],
+        }
+        win_s1 = {
+            "key": "acp:aaaa1111",
+            "machine_id": "WIN-WORK",
+            "alias": "WIN-WORK",
+            "hostname": "WIN-WORK",
+            "os": "Windows 10",
+            "root": r"E:\workspace\app",
+            "allow_exec": True,
+            "shell": "git-bash",
+            "acp_id": "aaaa1111",
+            "ephemeral": True,
+            "first_seen": now - 20,
+            "last_seen": now - 2,
+            "queue": [],
+        }
+        win_s2 = {
+            "key": "acp:bbbb2222",
+            "machine_id": "WIN-WORK-app",
+            "alias": "WIN-WORK",
+            "hostname": "WIN-WORK",
+            "os": "Windows 10",
+            "root": r"E:\workspace\app",
+            "allow_exec": True,
+            "shell": "git-bash",
+            "acp_id": "bbbb2222",
+            "ephemeral": True,
+            "first_seen": now - 10,
+            "last_seen": now,
+            "queue": [],
+        }
+        win_diff_root = dict(win_s2, key="acp:cccc3333", machine_id="WIN-WORK-other", root=r"E:\workspace\other")
+
+        # 1. Exact machine_id="WIN-WORK" MUST match win_s1 even when sibling shares hostname/alias="WIN-WORK"
+        c1, _, e1 = srv._resolve_target_machine_locked([mac_perm, win_s1, win_diff_root], "WIN-WORK", {"path": "a.py"})
+        self.assertEqual(e1, "")
+        self.assertIs(c1, win_s1)
+
+        # 2. Multiple concurrent sessions on the SAME host + root + exec route cleanly even if machine omitted
+        c2, _, e2 = srv._resolve_target_machine_locked([mac_perm, win_s1, win_s2], "", {"path": "a.py"})
+        self.assertEqual(e2, "")
+        self.assertIs(c2, win_s2)  # freshest
+
+        # 3. Multiple concurrent sessions on DIFFERENT roots still refuse ambiguous omitted machine
+        c3, _, e3 = srv._resolve_target_machine_locked([mac_perm, win_s1, win_diff_root], "", {"path": "a.py"})
+        self.assertIsNone(c3)
+        self.assertIn("同时在线", e3)
+
+        # 4. Disconnecting a bridge immediately wakes in-flight calls instead of waiting 120s timeout
+        ev = threading.Event()
+        with srv.BRIDGE_COND:
+            old_m = dict(srv.BRIDGE_MACHINES)
+            old_c = dict(srv.BRIDGE_CALLS)
+            srv.BRIDGE_MACHINES["acp:dead9999"] = dict(win_s2, key="acp:dead9999", acp_id="dead9999", bridge_id="bid9999")
+            srv.BRIDGE_CALLS["call_fastfail"] = {
+                "event": ev,
+                "ok": False,
+                "output": "",
+                "created_at": now,
+                "machine_key": "acp:dead9999",
+                "machine_id": "WIN-WORK-app",
+            }
+        try:
+            removed = srv._disconnect_bridges(acp_id="dead9999")
+            self.assertEqual(removed, 1)
+            self.assertTrue(ev.is_set())
+            self.assertIn("已断开", srv.BRIDGE_CALLS["call_fastfail"]["output"])
+        finally:
+            with srv.BRIDGE_COND:
+                srv.BRIDGE_MACHINES.clear()
+                srv.BRIDGE_MACHINES.update(old_m)
+                srv.BRIDGE_CALLS.clear()
+                srv.BRIDGE_CALLS.update(old_c)
+
 
 if __name__ == "__main__":
     unittest.main()
