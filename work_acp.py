@@ -609,6 +609,16 @@ def tool_alma_task(args: dict[str, Any]) -> str:
     raw_model = str(args.get("model") or "").strip()
     if raw_model:
         provider_id = (os.environ.get("ALMA_ACP_PROVIDER_ID") or "").strip()
+        if ":" not in raw_model and not provider_id:
+            try:
+                _op0 = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with _op0.open(f"{api_url}/api/threads/{urllib.parse.quote(thread_id, safe='')}", timeout=3) as _tr:
+                    _td = json.loads(_tr.read().decode("utf-8", errors="replace"))
+                _tm = str((_td.get("thread") or _td).get("model") or "")
+                if ":" in _tm:
+                    provider_id = _tm.split(":", 1)[0].strip()
+            except Exception:
+                pass
         if ":" not in raw_model and provider_id:
             raw_model = f"{provider_id}:{raw_model}"
         task_args["model"] = raw_model
