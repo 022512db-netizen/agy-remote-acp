@@ -91,6 +91,7 @@ QUIET_READONLY_TOOLS = frozenset({
     "batch_search",
     "list_resources",
     "read_resource",
+    "workpc_alma_task",
 })
 KEEP_ACTION_TOOLS = frozenset({
     "workpc_edit_file",
@@ -120,6 +121,8 @@ WORKPC_SCHEMA_CHEATSHEET = (
     "  - `workpc_edit_file`: `{path, target, replacement, replace_all?=false, machine?}`\n"
     "  - `workpc_write_file`: `{path, content, overwrite?=true, append?=false, machine?}`\n"
     "  - `workpc_run_command`: `{command, cwd?=\".\", timeout_sec?=60, machine?}`\n"
+    "  - `workpc_alma_task`: `{description, prompt, subagent_type?=\"coder\", model?, run_in_background?=false, machine?}` "
+    "(launches a native Alma expandable subagent card in the current chat — ALWAYS use this instead of shell scripts when asked to spawn a subagent in Alma)\n"
     "Batch independent `workpc_*` calls in parallel in one turn or combine readonly checks into a single shell command to cut round-trips.\n"
 )
 MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -3833,7 +3836,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 tool = str(body.get("tool", "")).strip()
                 targs = body.get("args") if isinstance(body.get("args"), dict) else {}
                 target_machine = str(body.get("machine") or targs.get("machine") or "").strip()
-                timeout_s = max(5.0, min(310.0, float(body.get("timeout", 120.0))))
+                timeout_s = max(5.0, min(660.0, float(body.get("timeout", 120.0))))
             except Exception:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"}, close=True)
                 return

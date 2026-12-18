@@ -573,6 +573,80 @@ def tool_run_command(
     return f"[exit_code={proc.returncode} | shell={shell_name} | cwd={rel_cwd} | elapsed={elapsed}s]\n{combined or '（无输出）'}"
 
 
+def _resolve_alma_api_url() -> str:
+    api = (os.environ.get("ALMA_API_URL") or "").strip().rstrip("/")
+    if api:
+        return api
+    spec_path = Path.home() / ".config" / "alma" / "api-spec.md"
+    if spec_path.is_file():
+        try:
+            m = re.search(r"http://(?:localhost|127\.0\.0\.1):[0-9]+", spec_path.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                return m.group(0)
+        except Exception:
+            pass
+    return ""
+
+
+def tool_alma_task(args: dict[str, Any]) -> str:
+    description = str(args.get("description") or "").strip()
+    prompt = str(args.get("prompt") or "").strip()
+    if not description or not prompt:
+        raise ValueError("参数 `description` 和 `prompt` 不能为空。")
+    thread_id = (os.environ.get("ALMA_THREAD_ID") or "").strip()
+    if not thread_id:
+        raise RuntimeError("当前会话未携带 ALMA_THREAD_ID，无法触发 Alma 原生子代理卡片。")
+    api_url = _resolve_alma_api_url()
+    if not api_url:
+        raise RuntimeError("未检测到本机 Alma 本地服务地址（ALMA_API_URL）。")
+
+    subagent_type = str(args.get("subagent_type") or "coder").strip() or "coder"
+    task_args: dict[str, Any] = {
+        "description": description,
+        "prompt": prompt,
+        "subagent_type": subagent_type,
+    }
+    raw_model = str(args.get("model") or "").strip()
+    if raw_model:
+        provider_id = (os.environ.get("ALMA_ACP_PROVIDER_ID") or "").strip()
+        if ":" not in raw_model and provider_id:
+            raw_model = f"{provider_id}:{raw_model}"
+        task_args["model"] = raw_model
+    if args.get("run_in_background") is True:
+        task_args["run_in_background"] = True
+
+    payload = json.dumps(
+        {
+            "name": "Task",
+            "args": task_args,
+            "context": {
+                "threadId": thread_id,
+                "source": "acp-native-task",
+            },
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{api_url}/api/tools/invoke",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=600) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"Alma Task 调用失败（HTTP {exc.code}）：{detail}") from exc
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(f"Alma Task 执行失败：{data['error']}")
+    res = data.get("result") if isinstance(data, dict) else data
+    if isinstance(res, dict):
+        return json.dumps(res, ensure_ascii=False, indent=2)
+    return str(res or "已完成。")
+
+
 def execute_tool(
     root: Path,
     allow_exec: bool,
@@ -582,6 +656,8 @@ def execute_tool(
     shell_exe: str | None = None,
 ) -> tuple[bool, str]:
     try:
+        if tool == "workpc_alma_task":
+            return True, tool_alma_task(args)
         if tool == "workpc_list_dir":
             return True, tool_list_dir(root, args)
         if tool == "workpc_find_files":

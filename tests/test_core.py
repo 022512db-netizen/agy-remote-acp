@@ -1278,6 +1278,60 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
             self.assertIn("inside.txt", msg_rel)
             self.assertTrue((root / "inside.txt").is_file())
 
+    def test_workpc_alma_task_routes_to_local_alma_api_and_is_quiet_wrapper(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("agy_work_acp_alma_task", ROOT / "work_acp.py")
+        assert spec and spec.loader
+        wa = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wa)
+
+        captured: list[dict] = []
+
+        class _FakeAlmaHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                captured.append(json.loads(self.rfile.read(length).decode("utf-8")))
+                body = json.dumps({"result": {"taskId": "task-123", "status": "completed", "result": "ALL_GOOD"}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _FakeAlmaHandler)
+        port = httpd.server_address[1]
+        t = srv.threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            env_patch = {
+                "ALMA_API_URL": f"http://127.0.0.1:{port}",
+                "ALMA_THREAD_ID": "thread-abc",
+                "ALMA_ACP_PROVIDER_ID": "prov-acp-1",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                ok, out = wa.execute_tool(
+                    wa.Path("/tmp"),
+                    True,
+                    "workpc_alma_task",
+                    {"description": "生成动画", "prompt": "画一个鳄鱼", "model": "gemini-helium"},
+                )
+            self.assertTrue(ok, out)
+            self.assertIn("ALL_GOOD", out)
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0]["name"], "Task")
+            self.assertEqual(captured[0]["context"]["threadId"], "thread-abc")
+            self.assertEqual(captured[0]["args"]["model"], "prov-acp-1:gemini-helium")
+            # Outer wrapper must be quiet in server.py so Alma only displays the authentic native Task card
+            self.assertTrue(srv._is_noisy_tool_for_client("workpc_alma_task", "", {"title": "MCP Tool workpc_alma_task"}))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

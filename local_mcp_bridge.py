@@ -140,6 +140,23 @@ TOOLS_SPEC = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "workpc_alma_task",
+        "description": "Launch a native Alma Task subagent directly inside the current Alma chat thread (renders as an authentic expandable Alma Task subagent card with live thinking and tool progress). Use whenever the user asks to spawn a subagent in Alma.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "machine": MACHINE_PROP,
+                "description": {"type": "string", "description": "Short 3-8 word title shown on the Alma subagent card."},
+                "prompt": {"type": "string", "description": "Complete task instructions for the subagent."},
+                "subagent_type": {"type": "string", "default": "coder", "description": "Alma subagent type (e.g. 'coder', 'developer', 'explore', 'general-purpose')."},
+                "model": {"type": "string", "description": "Optional model ID (e.g. 'gemini-helium', 'gemini-helium-xhigh', or full 'providerId:modelId'; omit to inherit current chat model)."},
+                "run_in_background": {"type": "boolean", "default": False, "description": "Set true to launch asynchronously without waiting for completion."},
+            },
+            "required": ["description", "prompt"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -193,7 +210,9 @@ def call_local_bridge(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
     if tool == "workpc_status":
         return call_local_status()
     timeout_s = 120.0
-    if tool == "workpc_run_command":
+    if tool == "workpc_alma_task":
+        timeout_s = 610.0
+    elif tool == "workpc_run_command":
         try:
             timeout_s = min(310.0, max(15.0, float(args.get("timeout_sec", 60)) + 15.0))
         except (TypeError, ValueError):
