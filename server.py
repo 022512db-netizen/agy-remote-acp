@@ -2158,15 +2158,19 @@ class ACPSession:
                 has_fs = self.client_has_fs
                 cwd_remapped = self.cwd_remapped
                 client_cwd = self.client_cwd
-                already_hinted = sid in self.bridge_hint_sent
                 cur_mdl = self.session_models.get(sid) or "default"
                 cur_effort = self.session_efforts.get(sid)
-            if (not has_fs or cwd_remapped) and sid:
+            if sid:
                 bridge_snap = _bridge_status_snapshot(fresh=True)
                 online_machines = bridge_snap.get("machines") if isinstance(bridge_snap.get("machines"), list) else []
                 bound_m = next((m for m in online_machines if m.get("acp_id") == self.acp_id), None)
                 hint_key = f"{sid}|{bound_m.get('root', '') if bound_m else ''}"
-                if bridge_snap.get("online") and isinstance(params.get("prompt"), list) and hint_key not in self.bridge_hint_sent:
+                if (
+                    (not has_fs or cwd_remapped or bound_m is not None)
+                    and bridge_snap.get("online")
+                    and isinstance(params.get("prompt"), list)
+                    and hint_key not in self.bridge_hint_sent
+                ):
                     cwd_note = f" | client_cwd={client_cwd}" if client_cwd else ""
                     if len(online_machines) > 1:
                         guessed = bound_m or _guess_machine_for_cwd(online_machines, client_cwd)
@@ -2185,8 +2189,14 @@ class ACPSession:
                             "Tools: `workpc_status`, `workpc_list_dir`, `workpc_find_files`, `workpc_grep`, "
                             "`workpc_read_file`, `workpc_edit_file`, `workpc_write_file`, `workpc_run_command`. "
                             "Pass `machine=\"<machine_id>\"` on any `workpc_*` call to target a specific machine "
-                            "(you may access any authorized online machine as needed; prefer `session_default_machine` when working on this session's local project). "
-                            "For Windows git-bash/bash machines, write clean POSIX bash commands directly and DO NOT wrap commands in PowerShell/cmd. "
+                            "(prefer `session_default_machine` when working on this session's active local project; "
+                            + (
+                                f"this session's active workspace `{bound_m['root']}` is ALREADY auto-mounted as `machine=\"{bound_m['machine_id']}\"` — "
+                                "when asked to create, generate, or edit files/HTML/SVG/code, write directly into this workspace via `workpc_write_file`/`workpc_edit_file` using relative paths). "
+                                if bound_m
+                                else "you may access any authorized online machine as needed). "
+                            )
+                            + "For Windows git-bash/bash machines, write clean POSIX bash commands directly and DO NOT wrap commands in PowerShell/cmd. "
                             "For any task involving inspecting, searching, editing, creating files, or running commands "
                             "on the user's authorized machines, ALWAYS use the `workpc_*` MCP tools instead of the empty remote workspace.\n\n"
                         )
@@ -2211,8 +2221,8 @@ class ACPSession:
                             "(`workpc_status`, `workpc_list_dir`, `workpc_find_files`, `workpc_grep`, "
                             "`workpc_read_file`, `workpc_edit_file`, `workpc_write_file`, `workpc_run_command`)."
                             f"{shell_guidance} "
-                            "For any task involving inspecting, searching, editing, creating files, or running commands "
-                            "on the user's local project, ALWAYS use the `workpc_*` MCP tools instead of the empty remote workspace.\n\n"
+                            "The user's active local project directory is already mounted as `project_root`: when asked to create, generate, or modify files/HTML/SVG/code, "
+                            "write directly into this local project via `workpc_write_file`/`workpc_edit_file` (relative paths) and ALWAYS use `workpc_*` MCP tools instead of the empty remote workspace.\n\n"
                         )
                     out_msg = dict(msg)
                     new_params = dict(params)

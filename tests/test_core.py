@@ -917,6 +917,134 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
                 srv.BRIDGE_CALLS.clear()
                 srv.BRIDGE_CALLS.update(old_c)
 
+    def test_embedded_bridge_hint_injected_and_updates_on_workspace_switch(self) -> None:
+        now = srv.time.time()
+        sess = srv.ACPSession.__new__(srv.ACPSession)
+        sess.acp_id = "deadbeef11112222"
+        sess.auto_approve = True
+        sess.created_at = now
+        sess.last_activity_at = now
+        sess.last_sse_disconnect_at = None
+        sess.sse_clients = 0
+        sess.closed = False
+        sess.returncode = None
+        sess.cond = srv.threading.Condition(srv.threading.RLock())
+        sess.write_lock = srv.threading.Lock()
+        sess.seq = 0
+        sess.buffer = []
+        sess.client_has_fs = True
+        sess.cwd_remapped = False
+        sess.client_cwd = "/tmp"
+        sess.bridge_hint_sent = set()
+        sess.session_models = {}
+        sess.session_base_models = {}
+        sess.session_efforts = {}
+        sess.pending_new_ids = set()
+        sess.pending_model_sets = {}
+        sess.pending_config_sets = {}
+        sess.job_transcript_offsets = {}
+        sess.active_prompt_jobs = {}
+        sess.session_active_job = {}
+        sess.tool_call_steps = {}
+        sess.thought_burst_chars = {}
+        sess.thought_burst_capped = set()
+        sess.thought_has_emitted = set()
+        sess.thought_needs_sep = set()
+        sess.suppressed_tool_ids = set()
+        sess.pretty_tool_titles = {}
+        sent_payloads: list[dict] = []
+
+        class _FakeStdin:
+            def write(self, data: str) -> None:
+                sent_payloads.append(json.loads(data))
+
+            def flush(self) -> None:
+                pass
+
+        class _FakeProc:
+            stdin = _FakeStdin()
+
+            def poll(self):
+                return None
+
+        sess.proc = _FakeProc()
+
+        with srv.BRIDGE_COND:
+            old_m = dict(srv.BRIDGE_MACHINES)
+            srv.BRIDGE_MACHINES["mac"] = {
+                "key": "mac",
+                "machine_id": "mac",
+                "alias": "mac",
+                "hostname": "MacBook",
+                "os": "Darwin",
+                "root": "/Users/demo/old-static",
+                "allow_exec": False,
+                "shell": "bash",
+                "acp_id": "",
+                "ephemeral": False,
+                "first_seen": now - 100,
+                "last_seen": now,
+                "queue": [],
+            }
+            srv.BRIDGE_MACHINES["acp:deadbeef11112222"] = {
+                "key": "acp:deadbeef11112222",
+                "machine_id": "MacBook-projA",
+                "alias": "MacBook",
+                "hostname": "MacBook",
+                "os": "Darwin",
+                "root": "/Users/demo/projA",
+                "allow_exec": True,
+                "shell": "bash",
+                "acp_id": "deadbeef11112222",
+                "ephemeral": True,
+                "first_seen": now - 5,
+                "last_seen": now,
+                "queue": [],
+            }
+        try:
+            ok1, err1 = sess.send_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/prompt",
+                    "params": {"sessionId": "sid-1", "prompt": [{"type": "text", "text": "画一个动画"}]},
+                }
+            )
+            self.assertTrue(ok1, err1)
+            self.assertEqual(len(sent_payloads), 1)
+            p1 = sent_payloads[0]["params"]["prompt"][0]["text"]
+            self.assertIn("session_default_machine=MacBook-projA", p1)
+            self.assertIn("/Users/demo/projA", p1)
+            self.assertIn("workpc_write_file", p1)
+
+            # Switch embedded bridge root to projB within the same session -> MUST re-inject updated hint
+            with srv.BRIDGE_COND:
+                srv.BRIDGE_MACHINES["acp:deadbeef11112222"]["root"] = "/Users/demo/projB"
+                srv.BRIDGE_MACHINES["acp:deadbeef11112222"]["machine_id"] = "MacBook-projB"
+                srv.BRIDGE_MACHINES["acp:deadbeef11112222"]["last_seen"] = srv.time.time()
+
+            ok2, err2 = sess.send_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/prompt",
+                    "params": {"sessionId": "sid-1", "prompt": [{"type": "text", "text": "再画一个"}]},
+                }
+            )
+            self.assertTrue(ok2, err2)
+            self.assertEqual(len(sent_payloads), 2)
+            p2 = sent_payloads[1]["params"]["prompt"][0]["text"]
+            self.assertIn("session_default_machine=MacBook-projB", p2)
+            self.assertIn("/Users/demo/projB", p2)
+        finally:
+            with srv.BRIDGE_COND:
+                srv.BRIDGE_MACHINES.clear()
+                srv.BRIDGE_MACHINES.update(old_m)
+            with srv.JOBS_LOCK:
+                for jid in list(srv.JOBS.keys()):
+                    if srv.JOBS[jid].conversation_id == "sid-1":
+                        srv.JOBS.pop(jid, None)
+
 
 if __name__ == "__main__":
     unittest.main()
