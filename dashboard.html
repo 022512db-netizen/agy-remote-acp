@@ -607,7 +607,7 @@
       .quota-group-models { display: none; }
       .topbar { padding: 10px 12px; gap: 8px; }
       .actions { width: 100%; justify-content: flex-start; }
-      #dlAcpBtn, #dlBridgeBtn { display: none !important; }
+      #dlAcpBtn { display: none !important; }
     }
     [data-theme="dark"] button.btn.switch-btn {
       border-color: rgba(160, 174, 192, 0.36);
@@ -626,7 +626,6 @@
     [data-embed="magpie"] .brand h1,
     [data-embed="magpie"] .actions,
     [data-embed="magpie"] #dlAcpBtn,
-    [data-embed="magpie"] #dlBridgeBtn,
     [data-embed="magpie"] #themeBtn,
     [data-embed="magpie"] #logoutBtn { display: none !important; }
     [data-embed="magpie"] .view-switch { margin-left: 0; }
@@ -674,8 +673,7 @@
       <span id="activePill" class="pill hidden">0 / 3 运行中</span>
     </div>
     <div class="actions">
-      <a id="dlAcpBtn" class="btn hidden" href="/api/acp/script" download="work_acp.py" style="text-decoration:none;">下载 ACP 脚本</a>
-      <a id="dlBridgeBtn" class="btn hidden" href="/api/bridge/script" download="work_bridge.py" style="text-decoration:none;">下载桥接脚本</a>
+      <a id="dlAcpBtn" class="btn hidden" href="/api/acp/script" download="work_acp.py" style="text-decoration:none;" title="单文件整合 ACP 与本机自动工具桥，仅需配置服务地址和密钥即可使用">下载客户端脚本</a>
       <button id="themeBtn" class="btn" type="button">深浅色</button>
       <button id="logoutBtn" class="btn hidden" type="button">退出</button>
     </div>
@@ -904,7 +902,6 @@
       const acpPill = document.getElementById("acpPill");
       const acpText = document.getElementById("acpText");
       const dlAcpBtn = document.getElementById("dlAcpBtn");
-      const dlBridgeBtn = document.getElementById("dlBridgeBtn");
       const activePill = document.getElementById("activePill");
       const logoutBtn = document.getElementById("logoutBtn");
       const jobListEl = document.getElementById("jobList");
@@ -1261,7 +1258,7 @@
         usageView.classList.add("hidden");
         viewSwitchEl.classList.add("hidden");
         if (usageCtrl) usageCtrl.hideTooltip();
-        [connPill, bridgePill, acpPill, dlAcpBtn, dlBridgeBtn, activePill, logoutBtn].forEach(el => el.classList.add("hidden"));
+        [connPill, bridgePill, acpPill, dlAcpBtn, activePill, logoutBtn].forEach(el => el.classList.add("hidden"));
         loginView.classList.remove("hidden");
         document.getElementById("loginErr").textContent = errMsg || "";
       }
@@ -1301,7 +1298,7 @@
       function showApp() {
         loginView.classList.add("hidden");
         viewSwitchEl.classList.remove("hidden");
-        [connPill, bridgePill, dlAcpBtn, dlBridgeBtn, activePill, logoutBtn].forEach(el => el.classList.remove("hidden"));
+        [connPill, bridgePill, dlAcpBtn, activePill, logoutBtn].forEach(el => el.classList.remove("hidden"));
         applyViewVisibility(false);
       }
 
@@ -1384,7 +1381,7 @@
           bridgePill.className = "pill live";
           bridgeText.textContent = `${machines.length} 台机器在线 · ${names}`;
           bridgePill.title = machines.map(m =>
-            `${m.machine_id || m.hostname || ""} (${m.os || ""}) | ${m.root || ""} | 命令: ${m.allow_exec ? "开" : "关"}${m.shell ? " | " + m.shell : ""}`
+            `${m.machine_id || m.hostname || ""}${m.ephemeral ? " [随请求挂载]" : " [常驻]"} (${m.os || ""}) | ${m.root || ""} | 命令: ${m.allow_exec ? "开" : "关"}${m.shell ? " | " + m.shell : ""}`
           ).join("\n");
         } else if (machines.length === 1) {
           const m = machines[0];
@@ -1392,11 +1389,11 @@
           const mTag = m.machine_id || m.hostname || "";
           bridgePill.className = "pill live";
           bridgeText.textContent = mTag ? `机器在线 · ${mTag} (${shortRoot})` : `机器在线 · ${shortRoot}`;
-          bridgePill.title = `${mTag} (${m.os || ""}) | ${m.root || ""} | 命令执行: ${m.allow_exec ? "开" : "关"}${m.shell ? " | 终端: " + m.shell : ""}`;
+          bridgePill.title = `${mTag}${m.ephemeral ? " [随请求自动挂载]" : " [常驻]"} (${m.os || ""}) | ${m.root || ""} | 命令执行: ${m.allow_exec ? "开" : "关"}${m.shell ? " | 终端: " + m.shell : ""}`;
         } else {
           bridgePill.className = "pill";
-          bridgeText.textContent = "授权机器未连接";
-          bridgePill.title = "在任意开发机运行 work_bridge.py 授权目录后，即可让远端 Antigravity 同时调用多台机器工具";
+          bridgeText.textContent = "按需自动连接";
+          bridgePill.title = "使用新版 work_acp.py 发请求时会自动挂载当前工作区目录，无需单独启动桥接脚本";
         }
 
         for (const n of nodes) renderNodeQuota(n);

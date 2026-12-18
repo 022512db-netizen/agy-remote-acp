@@ -65,11 +65,10 @@ flowchart LR
   - **无头命令行子代理模式（`-p` / `--session` / `--json`）**；
   - **基础模型与思考强度分离配置**（`--model` + `--effort`），兼容官方 `session/set_config_option`。
 
-### 3. 反向多机器本地代码桥（`work_bridge.py`）
-- **多机并发在线、各自独立授权**：任意多台开发机（如 Windows 工作机 + macOS 笔记本 + Linux 机）无需开端口、无需内网穿透，只要持有访问密钥运行单文件 `work_bridge.py --name <别名> --root <授权目录>`，即可同时在线互不顶掉（兼容旧版未传 `--name` 的客户端）；
-- **逐机沙箱隔离与防误操作路由**：每台机器独立锁定自己的 `--root` 授权目录（防 `../` 与符号链接越界）与 `--no-exec` 命令开关；远端模型通过 `workpc_status` 查看全部在线机器，并通过各 `workpc_*` 工具的 `machine` 参数精准路由；多台机器同时在线且漏传 `machine` 时，仅当绝对路径前缀能唯一命中某台机器时自动路由，否则拒绝盲猜并列出在线机器清单防改错电脑；
-- **默认优先使用 Git Bash / GNU Bash（`--shell auto`）**：Windows 下自动探测 Git for Windows 的 `usr\bin\bash.exe`（自动跳过 WSL 占位程序，开启 `UTF-8` 与 `MSYS_NO_PATHCONV=1` 防路径乱转），彻底告别慢且易踩转义坑的 PowerShell/cmd，并自动通知远端模型直写 POSIX Bash 命令；
-- 内置跨机路径兜底：当客户端传来 Windows 盘符路径（如 `E:\workspace\app`）时，服务端自动兜底为远端安全工作区并告知 `agy` 通过 `workpc_*` 操作真实本地代码，避免误读远端空目录。
+### 3. 一体化自动本地代码桥（已内置于 `work_acp.py`，零手动启动）
+- **只需 1 个链接 + 1 个密钥，发请求自动挂上**：`work_acp.py` 已内置完整本地文件/搜索/命令沙箱引擎；无论在 Windows、macOS 还是 Linux，只要在 Alma / T3 Code / Zed 或命令行配好 `AGY_ACP_URL` 和 `AGY_ACP_TOKEN`，每次发请求时自动将当前工作区目录挂载给远端 Antigravity，会话结束自动断开，**彻底告别每次开机手动启动第二个桥接脚本**；
+- **同机多窗口并发不互顶 & 多机并存**：每个 ACP 会话的内嵌桥接自动按会话隔离（同台电脑同时打开多个项目窗口互不顶掉，模型自动精准路由到各自目录）；如需跨电脑隔空操作另一台未发请求的机器，仍可按需在目标机后台常驻运行独立 `work_bridge.py`；
+- **严格沙箱与原生 Bash 执行**：所有读写、搜索与命令严格锁定在当前授权目录内（防 `../` 与符号链接越界），支持 `--no-exec` 禁用命令或 `--no-bridge` 关闭自动挂载；Windows 自动探测 Git Bash 并完全隐藏子进程黑窗（`UTF-8` + `MSYS_NO_PATHCONV=1`）。
 
 ### 4. 面向 ACP 客户端的协议级降噪与美化
 在真实高强度开发任务中，官方 `agy acp` 单轮可能输出上万字英文思考草稿与数十条零碎读文件/内部缓存事件。服务端在透传给客户端前内置了两项完全协议安全、可配置的降噪机制（**不影响后台模型深度思考，监控页仍完整保留全量步骤**）：
@@ -114,40 +113,39 @@ flowchart LR
    ```
 4. 参考 `examples/agy-remote-acp.service.example` 启动 systemd 服务，并参考 `examples/Caddyfile.example` 配置 Caddy HTTPS 反向代理（务必保留 `flush_interval -1` 保证 SSE 零缓冲）。
 
-### 2. 在工作电脑接入
+### 2. 在任意电脑接入（只需 1 个脚本 + 1 个链接 + 1 个密钥）
 
-无需 `pip install`，仅需本机已有 Python 3.9+（脚本也可直接在监控页右上角点击下载）。
+无需 `pip install`，仅需本机已有 Python 3.9+（在监控页右上角点 **下载客户端脚本** 获取 `work_acp.py`）。**内置自动本地代码桥，无需再单独开第二个脚本或开机手动启动。**
 
-#### 方式 A：接入 Alma / T3 Code / Zed 等 ACP 客户端
-在客户端的自定义 ACP Agent 设置中填入：
+#### 方式 A：接入 Alma / T3 Code / Zed 等 ACP 客户端（推荐）
+在客户端的自定义 ACP Agent 设置中只填两项：
 - **命令**：`python`（macOS / Linux 为 `python3`）
 - **参数**：`["/path/to/work_acp.py"]`（若宿主界面无模型选择器，可追加 `["--model", "gemini-4-neon", "--effort", "xhigh"]`）
-- **环境变量**：
+- **环境变量**（跟配普通 API 一样，只需 1 个链接 + 1 个密钥）：
   - `AGY_ACP_URL=https://agy.example.com`
   - `AGY_ACP_TOKEN=<你的访问密钥>`
+> 发消息时自动挂载当前工作区目录并开放读写/命令工具；如需禁用命令可加 `--no-exec`，纯聊天不挂载目录可加 `--no-bridge`。
 
 #### 方式 B：命令行直接当无头 ACP 子代理调用
 ```bash
 export AGY_ACP_URL="https://agy.example.com"
 export AGY_ACP_TOKEN="<你的访问密钥>"
 
-# 指定基础模型与思考强度
+# 自动挂载当前工作目录并调用远端模型
 python3 work_acp.py --model gemini-4-neon --effort xhigh -p "检查当前项目的构建报错原因"
 
 # 结构化 JSON 输出并支持 --session 多轮续聊
 python3 work_acp.py --model gemini-4-carbon --effort high --json -p "总结架构风险"
 ```
 
-#### 方式 C：启动本机代码读写桥（支持多台机器同时在线）
+#### （可选）仅用于跨电脑隔空控制的常驻桥接
+若你希望在 A 电脑发消息、跨机操作未打开客户端的 B 电脑，可在 B 电脑后台常驻运行独立 `work_bridge.py`：
 ```bash
-# 在任意一台或多台需要授权的电脑上分别运行（用 --name 区分机器名，默认取本机主机名）
 python3 work_bridge.py \
   --url https://agy.example.com \
   --token "<你的访问密钥>" \
-  --name "mac" \
+  --name "win-work" \
   --root "/path/to/your/project"
-# 另一台电脑可同时运行（例如 --name "win-work" --root "E:\workspace\app"），互不顶掉；
-# 若某台机器仅允许读写搜索、禁止远端执行本地命令，请追加 --no-exec
 ```
 
 ---

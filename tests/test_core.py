@@ -702,5 +702,130 @@ class TestMagpieDualNodeSync(unittest.TestCase):
                 srv.SYNC_SIGNATURES.update(old_sigs)
 
 
+class TestEmbeddedAutoBridge(unittest.TestCase):
+    def test_embedded_bridge_auto_attach_execute_and_disconnect(self) -> None:
+        import http.server
+        import threading
+        import work_acp as wa
+
+        old_tok = srv.TOKEN
+        srv.TOKEN = "test-embedded-token-1234567890"
+        with srv.BRIDGE_COND:
+            old_machines = dict(srv.BRIDGE_MACHINES)
+            srv.BRIDGE_MACHINES.clear()
+
+        httpd = srv.ReusableThreadingHTTPServer(("127.0.0.1", 0), srv.RemoteACPHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                sample = os.path.join(tmpdir, "hello.txt")
+                with open(sample, "w", encoding="utf-8") as f:
+                    f.write("auto-bridge-hello\n")
+
+                # 1. Single embedded bridge attaches fast via wait=0, serves workpc_read_file, and cleans up on stop
+                bridge = wa.EmbeddedBridge(
+                    f"http://127.0.0.1:{port}",
+                    srv.TOKEN,
+                    enabled=True,
+                    machine_name="dev-laptop",
+                    allow_exec=True,
+                )
+                try:
+                    bridge.ensure_attached("acp11112222", tmpdir, wait_ready_sec=3.0)
+                    snap = srv._bridge_status_snapshot(fresh=True)
+                    self.assertTrue(snap["online"])
+                    self.assertEqual(snap["online_count"], 1)
+                    self.assertEqual(snap["machines"][0]["acp_id"], "acp11112222")
+                    self.assertTrue(snap["machines"][0]["ephemeral"])
+
+                    ok, out = srv._dispatch_bridge_call("workpc_read_file", {"path": "hello.txt"}, timeout_sec=10.0)
+                    self.assertTrue(ok, out)
+                    self.assertIn("auto-bridge-hello", out)
+
+                    # 2. Second concurrent window on the SAME machine does not clobber the first window
+                    with tempfile.TemporaryDirectory() as tmpdir2:
+                        with open(os.path.join(tmpdir2, "other.txt"), "w", encoding="utf-8") as f:
+                            f.write("second-window\n")
+                        bridge2 = wa.EmbeddedBridge(
+                            f"http://127.0.0.1:{port}",
+                            srv.TOKEN,
+                            enabled=True,
+                            machine_name="dev-laptop",
+                            allow_exec=True,
+                        )
+                        try:
+                            bridge2.ensure_attached("acp33334444", tmpdir2, wait_ready_sec=3.0)
+                            snap2 = srv._bridge_status_snapshot(fresh=True)
+                            self.assertEqual(snap2["online_count"], 2)
+                            ids = {m["machine_id"] for m in snap2["machines"]}
+                            self.assertEqual(len(ids), 2)
+                            m2 = next(m for m in snap2["machines"] if m["acp_id"] == "acp33334444")
+                            ok2, out2 = srv._dispatch_bridge_call(
+                                "workpc_read_file", {"path": "other.txt"}, timeout_sec=10.0, target_machine=m2["machine_id"]
+                            )
+                            self.assertTrue(ok2, out2)
+                            self.assertIn("second-window", out2)
+                        finally:
+                            bridge2.stop()
+
+                    # After bridge2 disconnects, only bridge1 remains
+                    snap_after2 = srv._bridge_status_snapshot(fresh=True)
+                    self.assertEqual(snap_after2["online_count"], 1)
+                finally:
+                    bridge.stop()
+
+                snap_end = srv._bridge_status_snapshot(fresh=True)
+                self.assertFalse(snap_end["online"])
+                self.assertEqual(snap_end["online_count"], 0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            srv.TOKEN = old_tok
+            with srv.BRIDGE_COND:
+                srv.BRIDGE_MACHINES.clear()
+                srv.BRIDGE_MACHINES.update(old_machines)
+
+    def test_single_ephemeral_preferred_over_permanent_when_machine_omitted(self) -> None:
+        now = 2000.0
+        perm = {
+            "key": "win-work",
+            "machine_id": "WIN-WORK",
+            "alias": "",
+            "hostname": "WIN-WORK",
+            "os": "Windows 10",
+            "root": r"E:\workspace\app",
+            "allow_exec": True,
+            "shell": "git-bash",
+            "ephemeral": False,
+            "first_seen": now - 100,
+            "last_seen": now,
+            "queue": [],
+        }
+        ephem = {
+            "key": "acp:abcd1234",
+            "machine_id": "mac",
+            "alias": "mac",
+            "hostname": "Mac.local",
+            "os": "Darwin 27.2.0",
+            "root": "/Users/dev/proj",
+            "allow_exec": True,
+            "shell": "bash",
+            "acp_id": "abcd1234",
+            "ephemeral": True,
+            "first_seen": now - 2,
+            "last_seen": now,
+            "queue": [],
+        }
+        chosen, _, err = srv._resolve_target_machine_locked([perm, ephem], "", {"path": "README.md"})
+        self.assertEqual(err, "")
+        self.assertIs(chosen, ephem)
+        # Explicit machine="WIN-WORK" still reaches permanent machine cleanly
+        chosen2, _, err2 = srv._resolve_target_machine_locked([perm, ephem], "WIN-WORK", {"path": "README.md"})
+        self.assertEqual(err2, "")
+        self.assertIs(chosen2, perm)
+
+
 if __name__ == "__main__":
     unittest.main()

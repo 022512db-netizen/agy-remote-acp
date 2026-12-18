@@ -334,8 +334,55 @@ def _serialize_machine_locked(m: dict[str, Any], now: float) -> dict[str, Any]:
         "root": m.get("root", ""),
         "allow_exec": bool(m.get("allow_exec", False)),
         "shell": m.get("shell", ""),
+        "acp_id": m.get("acp_id", ""),
+        "ephemeral": bool(m.get("ephemeral", False)),
         "last_seen_ago": round(max(0.0, now - last_seen), 1) if last_seen > 0 else None,
     }
+
+
+def _allocate_bridge_slot_locked(base_id: str, root_dir: str, acp_id: str, now: float) -> tuple[str, str]:
+    """Allocate conflict-free (key, display_machine_id) so per-session embedded bridges never clobber other windows."""
+    if not acp_id:
+        return base_id.lower(), base_id
+    mkey = f"acp:{acp_id}"
+    existing = BRIDGE_MACHINES.get(mkey)
+    taken = {
+        str(m.get("machine_id") or "").lower()
+        for k, m in BRIDGE_MACHINES.items()
+        if k != mkey
+        and float(m.get("last_seen") or 0.0) > 0
+        and (now - float(m.get("last_seen") or 0.0)) <= BRIDGE_ONLINE_TTL_SEC
+    }
+    if existing and str(existing.get("root") or "") == root_dir:
+        cur_id = str(existing.get("machine_id") or "")
+        if cur_id and cur_id.lower() not in taken:
+            return mkey, cur_id
+    if base_id.lower() not in taken:
+        return mkey, base_id
+    folder = os.path.basename(_norm_path_for_match(root_dir)).strip()
+    folder_safe = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "-", folder).strip("-")[:20]
+    if folder_safe:
+        cand = f"{base_id}-{folder_safe}"[:64]
+        if cand.lower() not in taken:
+            return mkey, cand
+    return mkey, f"{base_id}-{acp_id[:4]}"[:64]
+
+
+def _disconnect_bridges(bridge_id: str = "", acp_id: str = "") -> int:
+    removed = 0
+    with BRIDGE_COND:
+        for k in list(BRIDGE_MACHINES.keys()):
+            m = BRIDGE_MACHINES[k]
+            match_bid = bool(bridge_id and m.get("bridge_id") == bridge_id)
+            match_acp = bool(acp_id and m.get("acp_id") == acp_id)
+            if match_bid or match_acp:
+                BRIDGE_MACHINES.pop(k, None)
+                removed += 1
+        if removed:
+            BRIDGE_COND.notify_all()
+    if removed:
+        _notify_watchers()
+    return removed
 
 
 def _online_machines_locked(now: float) -> list[dict[str, Any]]:
@@ -407,12 +454,12 @@ def _guess_machine_for_cwd(machines: list[dict[str, Any]], client_cwd: str) -> d
     return None
 
 
-def _bridge_status_snapshot() -> dict[str, Any]:
+def _bridge_status_snapshot(fresh: bool = False) -> dict[str, Any]:
     now = time.time()
     if BRIDGE_STATUS_URL:
         cached_ts = float(_BRIDGE_PROXY_CACHE.get("ts") or 0.0)
         cached_data = _BRIDGE_PROXY_CACHE.get("data")
-        if isinstance(cached_data, dict) and (now - cached_ts) < 2.0:
+        if not fresh and isinstance(cached_data, dict) and (now - cached_ts) < 2.0:
             return dict(cached_data)
         try:
             with _DIRECT_OPENER.open(BRIDGE_STATUS_URL, timeout=1.5) as resp:
@@ -510,6 +557,12 @@ def _resolve_target_machine_locked(
                 adjusted = dict(clean_args)
                 adjusted[path_key] = rel_path
                 return chosen, adjusted, ""
+
+    # If exactly one active per-session embedded bridge is online alongside permanent bridges,
+    # default to the requesting session's own machine when `machine` is omitted.
+    ephemerals = [m for m in online if m.get("ephemeral")]
+    if len(ephemerals) == 1:
+        return ephemerals[0], clean_args, ""
 
     avail = "\n".join(
         f"- machine=`{m['machine_id']}` | os={m['os']} | root={m['root']} | shell={m.get('shell') or 'default'} | exec={'on' if m.get('allow_exec') else 'off'}"
@@ -2065,13 +2118,15 @@ class ACPSession:
                 already_hinted = sid in self.bridge_hint_sent
                 cur_mdl = self.session_models.get(sid) or "default"
                 cur_effort = self.session_efforts.get(sid)
-            if (not has_fs or cwd_remapped) and sid and not already_hinted:
-                bridge_snap = _bridge_status_snapshot()
+            if (not has_fs or cwd_remapped) and sid:
+                bridge_snap = _bridge_status_snapshot(fresh=True)
                 online_machines = bridge_snap.get("machines") if isinstance(bridge_snap.get("machines"), list) else []
-                if bridge_snap.get("online") and isinstance(params.get("prompt"), list):
+                bound_m = next((m for m in online_machines if m.get("acp_id") == self.acp_id), None)
+                hint_key = f"{sid}|{bound_m.get('root', '') if bound_m else ''}"
+                if bridge_snap.get("online") and isinstance(params.get("prompt"), list) and hint_key not in self.bridge_hint_sent:
                     cwd_note = f" | client_cwd={client_cwd}" if client_cwd else ""
                     if len(online_machines) > 1:
-                        guessed = _guess_machine_for_cwd(online_machines, client_cwd)
+                        guessed = bound_m or _guess_machine_for_cwd(online_machines, client_cwd)
                         default_note = f" | session_default_machine={guessed['machine_id']}" if guessed else ""
                         lines = []
                         for m in online_machines:
@@ -2093,7 +2148,7 @@ class ACPSession:
                             "on the user's authorized machines, ALWAYS use the `workpc_*` MCP tools instead of the empty remote workspace.\n\n"
                         )
                     else:
-                        m0 = online_machines[0] if online_machines else bridge_snap
+                        m0 = bound_m or (online_machines[0] if online_machines else bridge_snap)
                         exec_note = "enabled" if m0.get("allow_exec") else "disabled"
                         shell_name = str(m0.get("shell") or "").strip()
                         shell_note = f" | shell={shell_name}" if shell_name else ""
@@ -2123,7 +2178,7 @@ class ACPSession:
                     new_params["prompt"] = new_prompt
                     out_msg["params"] = new_params
                     with self.cond:
-                        self.bridge_hint_sent.add(sid)
+                        self.bridge_hint_sent.add(hint_key)
 
             # Register mirrored dashboard job so the live web UI shows ACP progress & 14d history
             if rid is not None:
@@ -2206,6 +2261,7 @@ def _create_acp_session(auto_approve: bool = True) -> tuple[ACPSession | None, s
 def _close_acp_session(acp_id: str) -> bool:
     with ACP_LOCK:
         sess = ACP_SESSIONS.pop(acp_id, None)
+    _disconnect_bridges(acp_id=acp_id)
     if sess is None:
         return False
     sess.close()
@@ -3162,17 +3218,19 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
             allow_exec = (qs.get("allow_exec") or ["0"])[0] in ("1", "true", "True", "yes")
             shell_name = (qs.get("shell") or [""])[0][:32]
             bridge_id = (qs.get("bridge_id") or [""])[0][:64]
+            acp_id_q = (qs.get("acp_id") or [""])[0][:64].strip()
+            ephemeral = (qs.get("ephemeral") or ["0"])[0] in ("1", "true", "True", "yes") or bool(acp_id_q)
             try:
-                wait_s = max(1.0, min(25.0, float((qs.get("wait") or ["25"])[0])))
+                wait_s = max(0.0, min(25.0, float((qs.get("wait") or ["25"])[0])))
             except ValueError:
                 wait_s = 25.0
 
-            machine_id = _clean_machine_id(alias_name, host_name, bridge_id)
-            mkey = machine_id.lower()
+            base_machine_id = _clean_machine_id(alias_name, host_name, bridge_id)
             now_ts = time.time()
             was_online = False
             meta_changed = False
             with BRIDGE_COND:
+                mkey, machine_id = _allocate_bridge_slot_locked(base_machine_id, root_dir, acp_id_q, now_ts)
                 m = BRIDGE_MACHINES.get(mkey)
                 if m is None:
                     m = {
@@ -3185,6 +3243,8 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                         "root": root_dir,
                         "allow_exec": allow_exec,
                         "shell": shell_name,
+                        "acp_id": acp_id_q,
+                        "ephemeral": ephemeral,
                         "first_seen": now_ts,
                         "last_seen": now_ts,
                         "queue": [],
@@ -3201,6 +3261,8 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                         or m.get("allow_exec") != allow_exec
                         or m.get("shell") != shell_name
                         or m.get("bridge_id") != bridge_id
+                        or m.get("acp_id") != acp_id_q
+                        or bool(m.get("ephemeral")) != ephemeral
                     ):
                         meta_changed = True
                     m.update(
@@ -3213,6 +3275,8 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                             "root": root_dir,
                             "allow_exec": allow_exec,
                             "shell": shell_name,
+                            "acp_id": acp_id_q,
+                            "ephemeral": ephemeral,
                             "last_seen": now_ts,
                         }
                     )
@@ -3222,6 +3286,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 log(
                     f"workpc bridge connected machine={machine_id} os={os_name} "
                     f"shell={shell_name or 'default'} allow_exec={allow_exec}"
+                    + (f" acp={acp_id_q[:8]}" if acp_id_q else "")
                 )
                 _notify_watchers()
 
@@ -3298,7 +3363,18 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 pass
 
     def do_DELETE(self) -> None:
-        path = self.path.split("?", 1)[0]
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path == "/api/bridge/disconnect":
+            if not self._is_authorized():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            bid = (qs.get("bridge_id") or [""])[0][:64].strip()
+            aid = (qs.get("acp_id") or [""])[0][:64].strip()
+            removed = _disconnect_bridges(bridge_id=bid, acp_id=aid) if (bid or aid) else 0
+            self._send_json(HTTPStatus.OK, {"ok": True, "removed": removed})
+            return
         if path.startswith("/api/acp/sessions/"):
             if not self._is_authorized():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
@@ -3307,6 +3383,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
             if not RE_JOB_ID.match(acp_id):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_acp_id"})
                 return
+            _disconnect_bridges(acp_id=acp_id)
             with ACP_LOCK:
                 remote_target = ACP_REMOTE_SESSIONS.pop(acp_id, None)
             if remote_target:
