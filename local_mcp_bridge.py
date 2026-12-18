@@ -8,14 +8,18 @@ Zero third-party dependencies (Python 3.12 standard library only).
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sys
+import threading
 import urllib.error
 import urllib.request
 from typing import Any
 
 BRIDGE_BASE = os.environ.get("AGY_LOCAL_BRIDGE_URL", "http://127.0.0.1:8920").rstrip("/")
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+SEND_LOCK = threading.Lock()
 
 MACHINE_PROP = {
     "type": "string",
@@ -141,7 +145,7 @@ TOOLS_SPEC = [
 
 def call_local_status() -> tuple[bool, str]:
     try:
-        with urllib.request.urlopen(f"{BRIDGE_BASE}/api/bridge/status", timeout=10) as r:
+        with LOCAL_OPENER.open(f"{BRIDGE_BASE}/api/bridge/status", timeout=10) as r:
             d = json.loads(r.read().decode("utf-8"))
         if not d.get("online"):
             return True, "当前没有任何在线的授权机器（请在目标电脑运行 work_bridge.py）。"
@@ -206,7 +210,7 @@ def call_local_bridge(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s + 10.0) as r:
+        with LOCAL_OPENER.open(req, timeout=timeout_s + 10.0) as r:
             res = json.loads(r.read().decode("utf-8"))
         return bool(res.get("ok")), str(res.get("output", ""))
     except urllib.error.HTTPError as e:
@@ -216,71 +220,81 @@ def call_local_bridge(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
 
 
 def send(obj: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with SEND_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def _handle_tool_call(req_id: Any, tname: str, targs: dict[str, Any]) -> None:
+    ok, text = call_local_bridge(tname, targs)
+    send(
+        {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": text}],
+                "isError": not ok,
+            },
+        }
+    )
 
 
 def main() -> None:
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(req, dict):
-            continue
-        if "id" not in req:
-            continue
+    pool = ThreadPoolExecutor(max_workers=12)
+    try:
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(req, dict):
+                continue
+            if "id" not in req:
+                continue
 
-        req_id = req.get("id")
-        method = req.get("method")
-        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+            req_id = req.get("id")
+            method = req.get("method")
+            params = req.get("params") if isinstance(req.get("params"), dict) else {}
 
-        if method == "initialize":
-            ver = params.get("protocolVersion")
-            proto = ver if isinstance(ver, str) and ver.strip() else "2024-11-05"
-            send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocolVersion": proto,
-                        "capabilities": {"tools": {"listChanged": False}},
-                        "serverInfo": {"name": "workpc-bridge", "version": "1.0.0"},
-                    },
-                }
-            )
-        elif method == "ping":
-            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
-        elif method == "tools/list":
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_SPEC}})
-        elif method in ("resources/list", "prompts/list"):
-            key = "resources" if method.startswith("resources") else "prompts"
-            send({"jsonrpc": "2.0", "id": req_id, "result": {key: []}})
-        elif method == "tools/call":
-            tname = str(params.get("name") or "")
-            targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            ok, text = call_local_bridge(tname, targs)
-            send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": text}],
-                        "isError": not ok,
-                    },
-                }
-            )
-        else:
-            send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"Method not found: {method}"},
-                }
-            )
+            if method == "initialize":
+                ver = params.get("protocolVersion")
+                proto = ver if isinstance(ver, str) and ver.strip() else "2024-11-05"
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": proto,
+                            "capabilities": {"tools": {"listChanged": False}},
+                            "serverInfo": {"name": "workpc-bridge", "version": "1.1.0"},
+                        },
+                    }
+                )
+            elif method == "ping":
+                send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            elif method == "tools/list":
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_SPEC}})
+            elif method in ("resources/list", "prompts/list"):
+                key = "resources" if method.startswith("resources") else "prompts"
+                send({"jsonrpc": "2.0", "id": req_id, "result": {key: []}})
+            elif method == "tools/call":
+                tname = str(params.get("name") or "")
+                targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                pool.submit(_handle_tool_call, req_id, tname, targs)
+            else:
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32601, "message": f"Method not found: {method}"},
+                    }
+                )
+    finally:
+        pool.shutdown(wait=True)
 
 
 if __name__ == "__main__":

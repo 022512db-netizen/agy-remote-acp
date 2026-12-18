@@ -24,15 +24,20 @@ Optional flags (none required for daily use):
 from __future__ import annotations
 
 import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
 import fnmatch
 import http.client
+import io
 import json
 import os
 import platform
+import queue
 import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -43,6 +48,8 @@ import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
+
+_ORIG_URLOPEN = urllib.request.urlopen
 
 ALLOWED_EFFORTS = ("low", "medium", "high", "xhigh")
 INTERNAL_ID_PREFIX = "__work_acp_cfg_"
@@ -597,6 +604,194 @@ def execute_tool(
         return False, f"{type(exc).__name__}: {exc}"
 
 
+class _KeepAlivePool:
+    """Thread-safe HTTP/1.1 Keep-Alive pool eliminating repeated TCP+TLS handshakes.
+
+    Supports direct connections, transparent TUN proxies, and HTTP CONNECT proxies.
+    Falls back transparently to urllib.request.urlopen for SOCKS proxies or when urlopen is mocked.
+    """
+
+    def __init__(self, base_url: str, max_idle: int = 6, max_idle_age: float = 45.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        parsed = urllib.parse.urlsplit(self.base_url)
+        self.scheme = (parsed.scheme or "https").lower()
+        self.host = parsed.hostname or ""
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.max_idle_age = max_idle_age
+        self._ssl_ctx = ssl.create_default_context() if self.scheme == "https" else None
+        self._pool: queue.LifoQueue[tuple[http.client.HTTPConnection, float]] = queue.LifoQueue(maxsize=max(2, max_idle))
+
+        self._proxy_host: str | None = None
+        self._proxy_port: int | None = None
+        self._proxy_auth: str | None = None
+        self._use_urllib_fallback = self.scheme not in ("http", "https") or not self.host
+        if not self._use_urllib_fallback:
+            self._detect_proxy()
+
+    def _detect_proxy(self) -> None:
+        try:
+            if urllib.request.proxy_bypass(self.host):
+                return
+            proxies = urllib.request.getproxies()
+            raw = proxies.get(self.scheme) or proxies.get("all")
+            if not raw:
+                return
+            if "://" not in raw:
+                raw = "http://" + raw
+            pu = urllib.parse.urlsplit(raw)
+            ps = (pu.scheme or "").lower()
+            if ps != "http" or not pu.hostname:
+                self._use_urllib_fallback = True
+                return
+            self._proxy_host = pu.hostname
+            self._proxy_port = pu.port or 8080
+            if pu.username is not None:
+                user = urllib.parse.unquote(pu.username)
+                pwd = urllib.parse.unquote(pu.password or "")
+                tok = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+                self._proxy_auth = f"Basic {tok}"
+        except Exception:
+            self._use_urllib_fallback = True
+
+    def can_keepalive(self) -> bool:
+        return (not self._use_urllib_fallback) and (urllib.request.urlopen is _ORIG_URLOPEN)
+
+    def create_connection(self, timeout: float) -> http.client.HTTPConnection:
+        if self._proxy_host and self._proxy_port:
+            if self.scheme == "https":
+                conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                    self._proxy_host, self._proxy_port, timeout=timeout, context=self._ssl_ctx
+                )
+                tunnel_headers = {"Proxy-Authorization": self._proxy_auth} if self._proxy_auth else None
+                conn.set_tunnel(self.host, self.port, headers=tunnel_headers)
+                return conn
+            return http.client.HTTPConnection(self._proxy_host, self._proxy_port, timeout=timeout)
+        if self.scheme == "https":
+            return http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self._ssl_ctx)
+        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+
+    def _checkout(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        now = time.monotonic()
+        while True:
+            try:
+                conn, ts = self._pool.get_nowait()
+            except queue.Empty:
+                return self.create_connection(timeout), False
+            if now - ts > self.max_idle_age or conn.sock is None:
+                self._safe_close(conn)
+                continue
+            try:
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+            except Exception:
+                self._safe_close(conn)
+                continue
+            return conn, True
+
+    def _checkin(self, conn: http.client.HTTPConnection) -> None:
+        if conn.sock is None:
+            self._safe_close(conn)
+            return
+        try:
+            self._pool.put_nowait((conn, time.monotonic()))
+        except queue.Full:
+            self._safe_close(conn)
+
+    @staticmethod
+    def _safe_close(conn: http.client.HTTPConnection | None) -> None:
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _target_for_url(self, full_url: str) -> str:
+        if self._proxy_host and self.scheme == "http":
+            return full_url
+        p = urllib.parse.urlsplit(full_url)
+        target = p.path or "/"
+        if p.query:
+            target = f"{target}?{p.query}"
+        return target
+
+    def request_on(
+        self,
+        conn: http.client.HTTPConnection,
+        method: str,
+        full_url: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> tuple[int, bytes, bool]:
+        req_headers = dict(headers or {})
+        req_headers.setdefault("Connection", "keep-alive")
+        if self._proxy_host and self.scheme == "http" and self._proxy_auth:
+            req_headers.setdefault("Proxy-Authorization", self._proxy_auth)
+        conn.timeout = timeout
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+        conn.request(method, self._target_for_url(full_url), body=body, headers=req_headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        status = int(resp.status)
+        keep = not bool(resp.will_close)
+        if status >= 400:
+            raise urllib.error.HTTPError(full_url, status, resp.reason, resp.headers, io.BytesIO(data))
+        return status, data, keep
+
+    def request(
+        self,
+        method: str,
+        full_url: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 10.0,
+    ) -> tuple[int, bytes]:
+        if not self.can_keepalive():
+            req = urllib.request.Request(full_url, data=body, headers=headers or {}, method=method)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return int(getattr(resp, "status", 200)), resp.read()
+
+        conn, reused = self._checkout(timeout)
+        for attempt in range(2):
+            try:
+                status, data, keep = self.request_on(conn, method, full_url, body=body, headers=headers, timeout=timeout)
+                if keep:
+                    self._checkin(conn)
+                else:
+                    self._safe_close(conn)
+                return status, data
+            except urllib.error.HTTPError:
+                self._safe_close(conn)
+                raise
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                http.client.ResponseNotReady,
+                ConnectionResetError,
+                BrokenPipeError,
+                OSError,
+            ):
+                self._safe_close(conn)
+                if reused and attempt == 0:
+                    conn = self.create_connection(timeout)
+                    reused = False
+                    continue
+                raise
+        raise RuntimeError("unreachable")
+
+    def close_all(self) -> None:
+        while True:
+            try:
+                conn, _ = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            self._safe_close(conn)
+
+
 class EmbeddedBridge:
     """Automatic per-session local tool bridge embedded directly inside work_acp.py."""
 
@@ -610,6 +805,7 @@ class EmbeddedBridge:
         machine_name: str = "",
         allow_exec: bool = True,
         shell_opt: str = "auto",
+        http_pool: _KeepAlivePool | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token.strip()
@@ -626,6 +822,9 @@ class EmbeddedBridge:
         except Exception:
             self.shell_name, self.shell_exe = ("cmd" if os.name == "nt" else "sh"), None
 
+        self._http_pool = http_pool or _KeepAlivePool(self.base_url)
+        self._owns_pool = http_pool is None
+        self._executor = ThreadPoolExecutor(max_workers=8)
         self._lock = threading.Lock()
         self._acp_id: str = ""
         self._root: Path | None = self.fixed_root
@@ -653,7 +852,7 @@ class EmbeddedBridge:
             pass
         return None
 
-    def _build_poll_url(self, root: Path, acp_id: str, wait_sec: int) -> str:
+    def _build_poll_url(self, root: Path, acp_id: str, wait_sec: int, batch: bool = True) -> str:
         params: dict[str, str] = {
             "name": self.machine_name,
             "host": self.hostname,
@@ -665,6 +864,8 @@ class EmbeddedBridge:
             "ephemeral": "1",
             "wait": str(max(0, int(wait_sec))),
         }
+        if batch:
+            params["batch"] = "1"
         if acp_id:
             params["acp_id"] = acp_id
         return f"{self.base_url}/api/bridge/poll?{urllib.parse.urlencode(params)}"
@@ -672,7 +873,7 @@ class EmbeddedBridge:
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         h = {
             "Authorization": f"Bearer {self.token}",
-            "User-Agent": "agy-remote-acp/1.2",
+            "User-Agent": "agy-remote-acp/1.3",
         }
         if extra:
             h.update(extra)
@@ -680,14 +881,13 @@ class EmbeddedBridge:
 
     def _post_result(self, call_id: str, ok: bool, output: str) -> None:
         payload = json.dumps({"call_id": call_id, "ok": ok, "output": output}, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
+        self._http_pool.request(
+            "POST",
             f"{self.base_url}/api/bridge/result",
-            data=payload,
+            body=payload,
             headers=self._headers({"Content-Type": "application/json"}),
-            method="POST",
+            timeout=20.0,
         )
-        with urllib.request.urlopen(req, timeout=20) as r:
-            r.read()
 
     def _handle_call_async(self, item: dict[str, Any]) -> None:
         call_id = str(item.get("call_id") or "")
@@ -711,18 +911,28 @@ class EmbeddedBridge:
         except Exception:
             pass
 
+    def _dispatch_poll_payload(self, raw_bytes: bytes) -> None:
+        text = raw_bytes.decode("utf-8", errors="replace").strip()
+        if not text:
+            return
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            return
+        items = parsed.get("items")
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict) and it.get("call_id") and not self._stop_event.is_set():
+                    self._executor.submit(self._handle_call_async, it)
+        elif parsed.get("call_id") and not self._stop_event.is_set():
+            self._executor.submit(self._handle_call_async, parsed)
+
     def _register_once(self, root: Path, acp_id: str) -> bool:
-        """Fast wait=0 handshake so server immediately sees this machine before first prompt."""
-        url = self._build_poll_url(root, acp_id, wait_sec=0)
-        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        """Fast wait=0 handshake reusing keep-alive pool so server immediately sees this machine."""
+        url = self._build_poll_url(root, acp_id, wait_sec=0, batch=True)
         try:
-            with urllib.request.urlopen(req, timeout=4.0) as r:
-                if r.status == 200:
-                    data = r.read().decode("utf-8", errors="replace").strip()
-                    if data:
-                        item = json.loads(data)
-                        if isinstance(item, dict) and item.get("call_id"):
-                            threading.Thread(target=self._handle_call_async, args=(item,), daemon=True).start()
+            status, raw = self._http_pool.request("GET", url, headers=self._headers(), timeout=4.0)
+            if status == 200 and raw:
+                self._dispatch_poll_payload(raw)
             return True
         except urllib.error.HTTPError as e:
             if e.code == 401:
@@ -735,38 +945,66 @@ class EmbeddedBridge:
 
     def _poll_loop(self) -> None:
         backoff = 1.0
-        while not self._stop_event.is_set():
-            with self._lock:
-                root = self._root
-                acp_id = self._acp_id
-            if root is None:
-                self._stop_event.wait(0.5)
-                continue
-            url = self._build_poll_url(root, acp_id, wait_sec=25)
-            req = urllib.request.Request(url, headers=self._headers(), method="GET")
-            try:
-                with urllib.request.urlopen(req, timeout=35) as r:
+        poll_conn: http.client.HTTPConnection | None = None
+        try:
+            while not self._stop_event.is_set():
+                with self._lock:
+                    root = self._root
+                    acp_id = self._acp_id
+                if root is None:
+                    self._stop_event.wait(0.5)
+                    continue
+                url = self._build_poll_url(root, acp_id, wait_sec=25, batch=True)
+                try:
+                    if self._http_pool.can_keepalive():
+                        reused = poll_conn is not None
+                        if poll_conn is None:
+                            poll_conn = self._http_pool.create_connection(timeout=35.0)
+                        try:
+                            status, raw, keep = self._http_pool.request_on(
+                                poll_conn, "GET", url, headers=self._headers(), timeout=35.0
+                            )
+                            if not keep:
+                                _KeepAlivePool._safe_close(poll_conn)
+                                poll_conn = None
+                        except (
+                            http.client.RemoteDisconnected,
+                            http.client.BadStatusLine,
+                            http.client.CannotSendRequest,
+                            http.client.ResponseNotReady,
+                            ConnectionResetError,
+                            BrokenPipeError,
+                            OSError,
+                        ):
+                            _KeepAlivePool._safe_close(poll_conn)
+                            poll_conn = None
+                            if reused and not self._stop_event.is_set():
+                                continue
+                            raise
+                    else:
+                        status, raw = self._http_pool.request("GET", url, headers=self._headers(), timeout=35.0)
                     backoff = 1.0
                     self._ready_event.set()
-                    if r.status == 204:
+                    if status == 204 or not raw:
                         continue
-                    data = r.read().decode("utf-8", errors="replace").strip()
-                    if not data:
-                        continue
-                    item = json.loads(data)
-                    if isinstance(item, dict) and item.get("call_id"):
-                        threading.Thread(target=self._handle_call_async, args=(item,), daemon=True).start()
-            except urllib.error.HTTPError as e:
-                if e.code == 401:
-                    sys.stderr.write("[work_acp] 内置桥接鉴权失败（HTTP 401），已停止自动桥接。\n")
-                    sys.stderr.flush()
-                    self._ready_event.set()
-                    return
-                self._stop_event.wait(backoff)
-                backoff = min(8.0, backoff * 1.5)
-            except Exception:
-                self._stop_event.wait(backoff)
-                backoff = min(8.0, backoff * 1.5)
+                    self._dispatch_poll_payload(raw)
+                except urllib.error.HTTPError as e:
+                    _KeepAlivePool._safe_close(poll_conn)
+                    poll_conn = None
+                    if e.code == 401:
+                        sys.stderr.write("[work_acp] 内置桥接鉴权失败（HTTP 401），已停止自动桥接。\n")
+                        sys.stderr.flush()
+                        self._ready_event.set()
+                        return
+                    self._stop_event.wait(backoff)
+                    backoff = min(8.0, backoff * 1.5)
+                except Exception:
+                    _KeepAlivePool._safe_close(poll_conn)
+                    poll_conn = None
+                    self._stop_event.wait(backoff)
+                    backoff = min(8.0, backoff * 1.5)
+        finally:
+            _KeepAlivePool._safe_close(poll_conn)
 
     def ensure_attached(self, acp_id: str, cwd: str | None = None, wait_ready_sec: float = 3.0) -> None:
         """Start (or update workspace root of) the embedded bridge and wait for fast registration."""
@@ -816,16 +1054,21 @@ class EmbeddedBridge:
         self._ready_event.set()
         if was_started:
             q = urllib.parse.urlencode({"bridge_id": self.bridge_id, "acp_id": acp_id})
-            req = urllib.request.Request(
-                f"{self.base_url}/api/bridge/disconnect?{q}",
-                headers=self._headers(),
-                method="DELETE",
-            )
             try:
-                with urllib.request.urlopen(req, timeout=2.5) as r:
-                    r.read()
+                self._http_pool.request(
+                    "DELETE",
+                    f"{self.base_url}/api/bridge/disconnect?{q}",
+                    headers=self._headers(),
+                    timeout=2.5,
+                )
             except Exception:
                 pass
+        try:
+            self._executor.shutdown(wait=False)
+        except Exception:
+            pass
+        if self._owns_pool:
+            self._http_pool.close_all()
 
 
 # ==============================================================================
@@ -834,7 +1077,13 @@ class EmbeddedBridge:
 
 
 class RemoteACPClient:
-    def __init__(self, base_url: str, token: str, auto_approve: bool = True) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        auto_approve: bool = True,
+        http_pool: _KeepAlivePool | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token.strip()
         self.auto_approve = auto_approve
@@ -843,11 +1092,13 @@ class RemoteACPClient:
         self.last_seq = 0
         self._closed_lock = threading.Lock()
         self._closed_remote = False
+        self._http_pool = http_pool or _KeepAlivePool(self.base_url)
+        self._owns_pool = http_pool is None
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         h = {
             "Authorization": f"Bearer {self.token}",
-            "User-Agent": "agy-remote-acp/1.2",
+            "User-Agent": "agy-remote-acp/1.3",
         }
         if extra:
             h.update(extra)
@@ -860,10 +1111,16 @@ class RemoteACPClient:
         attempts: int = 3,
     ) -> bytes:
         last_exc: Exception | None = None
+        method = req.get_method()
+        url = req.full_url
+        body = req.data if isinstance(req.data, (bytes, bytearray)) else None
+        headers = dict(req.header_items())
         for idx in range(max(1, attempts)):
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    return resp.read()
+                _, raw = self._http_pool.request(
+                    method, url, body=bytes(body) if body is not None else None, headers=headers, timeout=timeout
+                )
+                return raw
             except urllib.error.HTTPError as exc:
                 if exc.code in (502, 503, 504) and idx + 1 < attempts and not self.stop_event.is_set():
                     last_exc = exc
@@ -922,16 +1179,17 @@ class RemoteACPClient:
                 return
             self._closed_remote = True
             aid = self.acp_id
-        req = urllib.request.Request(
-            f"{self.base_url}/api/acp/sessions/{aid}",
-            headers=self._headers(),
-            method="DELETE",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                resp.read()
+            self._http_pool.request(
+                "DELETE",
+                f"{self.base_url}/api/acp/sessions/{aid}",
+                headers=self._headers(),
+                timeout=8.0,
+            )
         except Exception:
             pass
+        if self._owns_pool:
+            self._http_pool.close_all()
 
     def stream_events(self, on_rpc_line) -> None:
         backoff = 0.5
@@ -1415,7 +1673,8 @@ def main() -> int:
         sys.stderr.write("错误：请通过 --url 或环境变量 AGY_ACP_URL 提供远端服务地址（例如 https://agy.example.com）。\n")
         return 2
 
-    client = RemoteACPClient(base_url, token, auto_approve=not args.no_auto_approve)
+    http_pool = _KeepAlivePool(base_url)
+    client = RemoteACPClient(base_url, token, auto_approve=not args.no_auto_approve, http_pool=http_pool)
     bridge = EmbeddedBridge(
         base_url,
         token,
@@ -1424,6 +1683,7 @@ def main() -> int:
         machine_name=args.bridge_name,
         allow_exec=not args.no_exec,
         shell_opt=args.shell,
+        http_pool=http_pool,
     )
 
     def _on_sig(_signum: int, _frame: Any) -> None:
@@ -1443,6 +1703,8 @@ def main() -> int:
         sys.stderr.write(f"[work_acp] 错误：{exc}\n")
         sys.stderr.flush()
         return 1
+    finally:
+        http_pool.close_all()
 
 
 if __name__ == "__main__":

@@ -1045,6 +1045,197 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
                     if srv.JOBS[jid].conversation_id == "sid-1":
                         srv.JOBS.pop(jid, None)
 
+    def test_progress_tools_prettified_for_acp_and_dashboard(self) -> None:
+        # 1. update_focus prettified cleanly
+        self.assertEqual(
+            srv._prettify_tool_title("update_focus", {"focus": "排查桥接路由逻辑"}, "", "update_focus"),
+            "当前进展：排查桥接路由逻辑",
+        )
+        # 2. update_steps supports JSON-string steps payload (actual agy wire format)
+        steps_str = json.dumps(
+            [
+                {"title": "核查配置", "status": "done"},
+                {"title": "修改服务端并测试", "status": "in_progress"},
+                {"title": "部署验收", "status": "pending"},
+            ],
+            ensure_ascii=False,
+        )
+        self.assertEqual(
+            srv._prettify_tool_title("update_steps", {"steps": steps_str}, "", "update_steps"),
+            "当前步骤：修改服务端并测试（已完成 1/3）",
+        )
+        # 3. Dashboard summary reuses the same human-readable progress text
+        disp, detail = srv._summarize_tool_call("update_steps", {"steps": steps_str})
+        self.assertEqual(disp, "当前步骤：修改服务端并测试（已完成 1/3）")
+        self.assertEqual(detail, "")
+        # 4. All-done state
+        all_done = [{"title": "A", "status": "done"}, {"title": "B", "status": "done"}]
+        self.assertEqual(
+            srv._prettify_tool_title("update_steps", {"steps": all_done}, "", "update_steps"),
+            "任务进度：全部完成（2/2）",
+        )
+        # 5. Never filtered as noisy readonly tool
+        self.assertFalse(srv._is_noisy_tool_for_client("update_steps", "", {"title": "update_steps"}))
+        self.assertFalse(srv._is_noisy_tool_for_client("update_focus", "", {"title": "update_focus"}))
+
+    def test_keepalive_pool_reuses_single_tcp_connection_and_recovers(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        spec = importlib.util.spec_from_file_location("agy_work_acp_ka", ROOT / "work_acp.py")
+        assert spec and spec.loader
+        wa = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wa)
+
+        client_ports: set[int] = set()
+        drop_once = {"flag": False}
+
+        class _KAHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                client_ports.add(self.client_address[1])
+                if self.path == "/drop" and not drop_once["flag"]:
+                    drop_once["flag"] = True
+                    self.connection.close()
+                    return
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _KAHandler)
+        port = httpd.server_address[1]
+        t = srv.threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        pool = wa._KeepAlivePool(f"http://127.0.0.1:{port}")
+        try:
+            for _ in range(4):
+                st, raw = pool.request("GET", f"http://127.0.0.1:{port}/ping", timeout=3.0)
+                self.assertEqual(st, 200)
+                self.assertEqual(raw, b'{"ok":true}')
+            # All 4 sequential requests MUST reuse the exact same TCP client port
+            self.assertEqual(len(client_ports), 1)
+
+            # Server unexpectedly dropping idle reused connection MUST auto-reconnect seamlessly
+            st2, raw2 = pool.request("GET", f"http://127.0.0.1:{port}/drop", timeout=3.0)
+            self.assertEqual(st2, 200)
+            self.assertEqual(raw2, b'{"ok":true}')
+            self.assertEqual(len(client_ports), 2)
+        finally:
+            pool.close_all()
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_bridge_poll_batch_mode_drains_concurrent_calls(self) -> None:
+        from http.server import ThreadingHTTPServer
+
+        old_tok = srv.TOKEN
+        srv.TOKEN = "tok_batch_test"
+        with srv.BRIDGE_COND:
+            old_m = dict(srv.BRIDGE_MACHINES)
+            srv.BRIDGE_MACHINES.clear()
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.RemoteACPHandler)
+        port = httpd.server_address[1]
+        t = srv.threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Register machine and enqueue 3 concurrent items
+            base = f"http://127.0.0.1:{port}"
+            headers = {"Authorization": "Bearer tok_batch_test"}
+            req0 = srv.urllib.request.Request(
+                f"{base}/api/bridge/poll?name=dev&host=dev&os=Darwin&root=/tmp&bridge_id=b1&acp_id=acpbatch1&wait=0&batch=1",
+                headers=headers,
+            )
+            with srv.urllib.request.urlopen(req0, timeout=3) as r0:
+                self.assertEqual(r0.status, 204)
+
+            with srv.BRIDGE_COND:
+                m = srv.BRIDGE_MACHINES["acp:acpbatch1"]
+                m["queue"].extend([
+                    {"call_id": "c1", "tool": "workpc_read_file", "args": {"path": "a.txt"}},
+                    {"call_id": "c2", "tool": "workpc_read_file", "args": {"path": "b.txt"}},
+                    {"call_id": "c3", "tool": "workpc_read_file", "args": {"path": "c.txt"}},
+                ])
+
+            req1 = srv.urllib.request.Request(
+                f"{base}/api/bridge/poll?name=dev&host=dev&os=Darwin&root=/tmp&bridge_id=b1&acp_id=acpbatch1&wait=0&batch=1",
+                headers=headers,
+            )
+            with srv.urllib.request.urlopen(req1, timeout=3) as r1:
+                self.assertEqual(r1.status, 200)
+                data = json.loads(r1.read().decode("utf-8"))
+            self.assertEqual([x["call_id"] for x in data.get("items", [])], ["c1", "c2", "c3"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            srv.TOKEN = old_tok
+            with srv.BRIDGE_COND:
+                srv.BRIDGE_MACHINES.clear()
+                srv.BRIDGE_MACHINES.update(old_m)
+
+    def test_local_mcp_bridge_executes_tool_calls_concurrently(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        in_flight = {"cur": 0, "max": 0}
+        lock = srv.threading.Lock()
+
+        class _SlowBridgeHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length)
+                with lock:
+                    in_flight["cur"] += 1
+                    in_flight["max"] = max(in_flight["max"], in_flight["cur"])
+                srv.time.sleep(0.15)
+                with lock:
+                    in_flight["cur"] -= 1
+                body = json.dumps({"ok": True, "output": "done"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _SlowBridgeHandler)
+        port = httpd.server_address[1]
+        t = srv.threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            env = os.environ.copy()
+            env["AGY_LOCAL_BRIDGE_URL"] = f"http://127.0.0.1:{port}"
+            proc = srv.subprocess.Popen(
+                [sys.executable, str(ROOT / "local_mcp_bridge.py")],
+                stdin=srv.subprocess.PIPE,
+                stdout=srv.subprocess.PIPE,
+                stderr=srv.subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            reqs = [
+                json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "workpc_read_file", "arguments": {"path": f"f{i}.txt"}}})
+                for i in range(1, 5)
+            ]
+            t0 = srv.time.monotonic()
+            out, err = proc.communicate("\n".join(reqs) + "\n", timeout=5)
+            elapsed = srv.time.monotonic() - t0
+            self.assertEqual(proc.returncode, 0, err)
+            resps = [json.loads(line) for line in out.strip().splitlines() if line.strip()]
+            self.assertEqual(sorted(r["id"] for r in resps), [1, 2, 3, 4])
+            # 4 calls x 0.15s sequentially would take >=0.60s and max concurrency=1; concurrent MUST overlap!
+            self.assertGreaterEqual(in_flight["max"], 2)
+            self.assertLess(elapsed, 0.55)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

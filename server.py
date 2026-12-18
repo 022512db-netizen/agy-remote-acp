@@ -105,7 +105,22 @@ KEEP_ACTION_TOOLS = frozenset({
     "run_command",
     "run_checks",
     "search_web",
+    "update_steps",
+    "update_focus",
 })
+WORKPC_SCHEMA_CHEATSHEET = (
+    "Direct `workpc` MCP schemas (invoke `call_mcp_tool(ServerName=\"workpc\", ToolName=..., Arguments=...)` "
+    "directly — DO NOT spend a turn calling `read_file` on `mcp/workpc/*.json` first):\n"
+    "  - `workpc_status`: `{}`\n"
+    "  - `workpc_list_dir`: `{path?=\".\", depth?=2, max_entries?=200, machine?}`\n"
+    "  - `workpc_find_files`: `{pattern?=\"*\", path?=\".\", max_results?=100, machine?}`\n"
+    "  - `workpc_grep`: `{pattern, path?=\".\", regex?=false, case_sensitive?=false, glob?=\"\", max_results?=80, machine?}`\n"
+    "  - `workpc_read_file`: `{path, start_line?=1, end_line?=300, machine?}`\n"
+    "  - `workpc_edit_file`: `{path, target, replacement, replace_all?=false, machine?}`\n"
+    "  - `workpc_write_file`: `{path, content, overwrite?=true, append?=false, machine?}`\n"
+    "  - `workpc_run_command`: `{command, cwd?=\".\", timeout_sec?=60, machine?}`\n"
+    "Batch independent `workpc_*` calls in parallel in one turn or combine readonly checks into a single shell command to cut round-trips.\n"
+)
 MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
 JOB_RETENTION_DAYS = max(1, int(os.environ.get("AGY_JOB_RETENTION_DAYS", "14")))
 JOB_RETENTION_SEC = JOB_RETENTION_DAYS * 86400
@@ -1964,7 +1979,15 @@ class ACPSession:
                     self.pretty_tool_titles.pop(tc_id, None)
             if suppressed:
                 return None
-            if pretty and upd.get("title") and upd.get("title") != pretty:
+            if isinstance(upd.get("args"), dict) or isinstance(upd.get("rawInput"), (dict, str)):
+                tname2, tparams2, tpath2 = _inspect_acp_tool_update(upd)
+                p2 = _prettify_tool_title(tname2, tparams2, tpath2, str(upd.get("title") or ""))
+                if p2:
+                    pretty = p2
+                    if tc_id and not is_terminal:
+                        with self.cond:
+                            self.pretty_tool_titles[tc_id] = p2
+            if pretty and upd.get("title") != pretty:
                 new_obj = dict(obj)
                 new_params = dict(params)
                 new_upd = dict(upd)
@@ -2198,7 +2221,8 @@ class ACPSession:
                             )
                             + "For Windows git-bash/bash machines, write clean POSIX bash commands directly and DO NOT wrap commands in PowerShell/cmd. "
                             "For any task involving inspecting, searching, editing, creating files, or running commands "
-                            "on the user's authorized machines, ALWAYS use the `workpc_*` MCP tools instead of the empty remote workspace.\n\n"
+                            "on the user's authorized machines, ALWAYS use the `workpc_*` MCP tools instead of the empty remote workspace.\n"
+                            f"{WORKPC_SCHEMA_CHEATSHEET}\n"
                         )
                     else:
                         m0 = bound_m or (online_machines[0] if online_machines else bridge_snap)
@@ -2222,7 +2246,8 @@ class ACPSession:
                             "`workpc_read_file`, `workpc_edit_file`, `workpc_write_file`, `workpc_run_command`)."
                             f"{shell_guidance} "
                             "The user's active local project directory is already mounted as `project_root`: when asked to create, generate, or modify files/HTML/SVG/code, "
-                            "write directly into this local project via `workpc_write_file`/`workpc_edit_file` (relative paths) and ALWAYS use `workpc_*` MCP tools instead of the empty remote workspace.\n\n"
+                            "write directly into this local project via `workpc_write_file`/`workpc_edit_file` (relative paths) and ALWAYS use `workpc_*` MCP tools instead of the empty remote workspace.\n"
+                            f"{WORKPC_SCHEMA_CHEATSHEET}\n"
                         )
                     out_msg = dict(msg)
                     new_params = dict(params)
@@ -2587,6 +2612,13 @@ def _record_step(job: Job, t0: float, msg: str, phase: str | None = None, notify
 def _inspect_acp_tool_update(upd: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
     """Extract normalized tool name, arguments dict, and target path from an ACP tool_call/update payload."""
     raw_params = upd.get("args") if isinstance(upd.get("args"), dict) else upd.get("rawInput")
+    if isinstance(raw_params, str) and raw_params.strip().startswith("{"):
+        try:
+            parsed = json.loads(raw_params)
+            if isinstance(parsed, dict):
+                raw_params = parsed
+        except Exception:
+            pass
     params_dict: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
     tname = str(upd.get("name") or "").strip()
     title = str(upd.get("title") or "").strip()
@@ -2651,9 +2683,49 @@ def _short_basename(path_str: str) -> str:
     return s.rsplit("/", 1)[-1]
 
 
+def _format_progress_tool(norm: str, params_dict: dict[str, Any]) -> str:
+    """Format native update_focus / update_steps tool payloads into concise Chinese progress text."""
+    if norm == "update_focus":
+        focus = re.sub(r"\s+", " ", str(params_dict.get("focus") or "").strip())
+        if len(focus) > 44:
+            focus = focus[:41] + "…"
+        return f"当前进展：{focus}" if focus else "更新进展"
+    if norm == "update_steps":
+        raw_steps = params_dict.get("steps")
+        if isinstance(raw_steps, str):
+            try:
+                raw_steps = json.loads(raw_steps)
+            except Exception:
+                raw_steps = []
+        steps = [s for s in raw_steps if isinstance(s, dict) and str(s.get("title") or "").strip()] if isinstance(raw_steps, list) else []
+        if not steps:
+            return "更新任务进度"
+        total = len(steps)
+        done_cnt = sum(1 for s in steps if str(s.get("status") or "").lower() == "done")
+        active = [re.sub(r"\s+", " ", str(s["title"]).strip()) for s in steps if str(s.get("status") or "").lower() == "in_progress"]
+        failed = [re.sub(r"\s+", " ", str(s["title"]).strip()) for s in steps if str(s.get("status") or "").lower() == "failed"]
+        if failed:
+            t = failed[0][:32] + ("…" if len(failed[0]) > 32 else "")
+            return f"步骤异常：{t}（已完成 {done_cnt}/{total}）"
+        if done_cnt == total:
+            return f"任务进度：全部完成（{total}/{total}）"
+        if active:
+            label = "、".join(active[:2]) + (" 等" if len(active) > 2 else "")
+            if len(label) > 34:
+                label = label[:31] + "…"
+            return f"当前步骤：{label}（已完成 {done_cnt}/{total}）"
+        first = re.sub(r"\s+", " ", str(steps[0]["title"]).strip())
+        if len(first) > 30:
+            first = first[:27] + "…"
+        return f"任务计划：{first}" if total == 1 else f"任务计划：{first} 等 {total} 步"
+    return norm
+
+
 def _prettify_tool_title(tname: str, params_dict: dict[str, Any], target_path: str, orig_title: str) -> str:
     """Turn ugly 'MCP Tool workpc_edit_file' into concise human-readable Chinese titles for Alma."""
     norm = tname.strip().lower()
+    if norm in ("update_steps", "update_focus"):
+        return _format_progress_tool(norm, params_dict)
     fname = _short_basename(target_path)
     if norm in ("workpc_edit_file", "edit_file", "replace_file_content", "multi_replace_file_content", "apply_edits"):
         return f"修改 {fname}" if fname else "修改文件"
@@ -2687,7 +2759,11 @@ def _summarize_tool_call(tname: str, params: Any) -> tuple[str, str]:
         if isinstance(params.get("Arguments"), dict):
             search_params = params["Arguments"]
     if not isinstance(search_params, dict) or not search_params:
+        if display_name.lower() in ("update_steps", "update_focus"):
+            return _format_progress_tool(display_name.lower(), {}), ""
         return display_name, ""
+    if display_name.lower() in ("update_steps", "update_focus"):
+        return _format_progress_tool(display_name.lower(), search_params), ""
     for key in ("command", "CommandLine", "path", "Path", "query", "Query", "pattern", "url", "Url"):
         val = search_params.get(key)
         if isinstance(val, str) and val.strip():
@@ -3273,6 +3349,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
             bridge_id = (qs.get("bridge_id") or [""])[0][:64]
             acp_id_q = (qs.get("acp_id") or [""])[0][:64].strip()
             ephemeral = (qs.get("ephemeral") or ["0"])[0] in ("1", "true", "True", "yes") or bool(acp_id_q)
+            batch_mode = (qs.get("batch") or ["0"])[0] in ("1", "true", "True", "yes")
             try:
                 wait_s = max(0.0, min(25.0, float((qs.get("wait") or ["25"])[0])))
             except ValueError:
@@ -3345,6 +3422,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
 
             deadline = time.monotonic() + wait_s
             item = None
+            batch_items: list[dict[str, Any]] = []
             with BRIDGE_COND:
                 while True:
                     cur = BRIDGE_MACHINES.get(mkey)
@@ -3353,7 +3431,11 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                     if bridge_id and cur.get("bridge_id") != bridge_id:
                         break
                     if cur["queue"]:
-                        item = cur["queue"].pop(0)
+                        if batch_mode:
+                            batch_items = cur["queue"][:16]
+                            del cur["queue"][:16]
+                        else:
+                            item = cur["queue"].pop(0)
                         cur["last_seen"] = time.time()
                         break
                     rem = deadline - time.monotonic()
@@ -3362,7 +3444,12 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                         break
                     BRIDGE_COND.wait(timeout=rem)
 
-            if item is None:
+            if batch_mode:
+                if not batch_items:
+                    self._send_empty(HTTPStatus.NO_CONTENT)
+                else:
+                    self._send_json(HTTPStatus.OK, {"items": batch_items})
+            elif item is None:
                 self._send_empty(HTTPStatus.NO_CONTENT)
             else:
                 self._send_json(HTTPStatus.OK, item)
