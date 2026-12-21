@@ -1333,6 +1333,38 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_embedded_bridge_preserves_session_cwd_on_prompt_without_cwd(self) -> None:
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("agy_work_acp_cwd_keep", ROOT / "work_acp.py")
+        assert spec and spec.loader
+        wa = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wa)
+
+        with tempfile.TemporaryDirectory() as d_proj_a, tempfile.TemporaryDirectory() as d_proj_b:
+            proj_a = wa.Path(d_proj_a).resolve()
+            proj_b = wa.Path(d_proj_b).resolve()
+            registered: list[wa.Path] = []
+
+            bridge = wa.EmbeddedBridge("https://example.invalid", "tok_test", enabled=True)
+            with mock.patch.object(bridge, "_register_once", side_effect=lambda r, _a: (registered.append(r) or True)), \
+                 mock.patch.object(bridge, "_poll_loop", return_value=None):
+                # 1. session/new mounts proj_a
+                bridge.ensure_attached("acp-1", str(proj_a), wait_ready_sec=0.1)
+                self.assertEqual(bridge._root, proj_a)
+                self.assertEqual(registered, [proj_a])
+
+                # 2. session/prompt passes cwd=None — MUST preserve proj_a instead of resetting to Path.cwd()
+                bridge.ensure_attached("acp-1", None, wait_ready_sec=0.1)
+                self.assertEqual(bridge._root, proj_a)
+                self.assertEqual(registered, [proj_a])
+
+                # 3. Switching to a new project dir hot-switches root to proj_b
+                bridge.ensure_attached("acp-1", str(proj_b), wait_ready_sec=0.1)
+                self.assertEqual(bridge._root, proj_b)
+                self.assertEqual(registered, [proj_a, proj_b])
+            bridge.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

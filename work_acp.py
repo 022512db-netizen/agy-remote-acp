@@ -919,7 +919,7 @@ class EmbeddedBridge:
         self._ready_event = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def _pick_root(self, candidate_cwd: str | None) -> Path | None:
+    def _pick_root(self, candidate_cwd: str | None, current_root: Path | None = None) -> Path | None:
         if self.fixed_root is not None:
             return self.fixed_root if self.fixed_root.is_dir() else None
         if isinstance(candidate_cwd, str) and candidate_cwd.strip():
@@ -929,6 +929,8 @@ class EmbeddedBridge:
                     return p
             except Exception:
                 pass
+        if current_root is not None and current_root.is_dir():
+            return current_root
         try:
             cur = Path.cwd().resolve()
             if cur.is_dir():
@@ -1095,7 +1097,11 @@ class EmbeddedBridge:
         """Start (or update workspace root of) the embedded bridge and wait for fast registration."""
         if not self.enabled:
             return
-        picked = self._pick_root(cwd)
+        with self._lock:
+            if self._stopped:
+                return
+            current_root = self._root
+        picked = self._pick_root(cwd, current_root)
         if picked is None:
             return
         need_register = False
