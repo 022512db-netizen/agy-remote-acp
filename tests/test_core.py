@@ -1016,6 +1016,7 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
             self.assertIn("session_default_machine=MacBook-projA", p1)
             self.assertIn("/Users/demo/projA", p1)
             self.assertIn("workpc_write_file", p1)
+            self.assertIn("DO NOT waste a turn calling `workpc_status`", p1)
 
             # Switch embedded bridge root to projB within the same session -> MUST re-inject updated hint
             with srv.BRIDGE_COND:

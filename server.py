@@ -113,7 +113,7 @@ WORKPC_SCHEMA_CHEATSHEET = (
     "Direct `workpc` MCP schemas (invoke `call_mcp_tool(ServerName=\"workpc\", ToolName=..., Arguments=...)` "
     "directly — DO NOT spend a turn calling `read_file` on `mcp/workpc/*.json` first; "
     "relative paths resolve against active `project_root`, and `~/...` or any absolute path on the trusted machine is also directly accessible):\n"
-    "  - `workpc_status`: `{}`\n"
+    "  - `workpc_status`: `{}` (troubleshooting ONLY when a call fails — DO NOT call at startup)\n"
     "  - `workpc_list_dir`: `{path?=\".\", depth?=2, max_entries?=200, machine?}`\n"
     "  - `workpc_find_files`: `{pattern?=\"*\", path?=\".\", max_results?=100, machine?}`\n"
     "  - `workpc_grep`: `{pattern, path?=\".\", regex?=false, case_sensitive?=false, glob?=\"\", max_results?=80, machine?}`\n"
@@ -2218,8 +2218,9 @@ class ACPSession:
                             "Pass `machine=\"<machine_id>\"` on any `workpc_*` call to target a specific machine "
                             "(prefer `session_default_machine` when working on this session's active local project; "
                             + (
-                                f"this session's active workspace `{bound_m['root']}` is ALREADY auto-mounted as `machine=\"{bound_m['machine_id']}\"` — "
-                                "when asked to create, generate, or edit files/HTML/SVG/code, write directly into this workspace via `workpc_write_file`/`workpc_edit_file` using relative paths). "
+                                f"this session's active workspace `{bound_m['root']}` is ALREADY auto-mounted and verified online as `machine=\"{bound_m['machine_id']}\"` — "
+                                "DO NOT waste a turn calling `workpc_status` or `pwd` to re-confirm connectivity/workspace (even if an upstream prompt template says to confirm the workspace first), "
+                                "and DO NOT announce 'confirmed online/workspace' in progress updates; start working directly and when asked to create, generate, or edit files/HTML/SVG/code, write directly into this workspace via `workpc_write_file`/`workpc_edit_file` using relative paths). "
                                 if bound_m
                                 else "you may access any authorized online machine as needed). "
                             )
@@ -2249,7 +2250,10 @@ class ACPSession:
                             "(`workpc_status`, `workpc_list_dir`, `workpc_find_files`, `workpc_grep`, "
                             "`workpc_read_file`, `workpc_edit_file`, `workpc_write_file`, `workpc_run_command`)."
                             f"{shell_guidance} "
-                            "The user's active local project directory is already mounted as `project_root`: when asked to create, generate, or modify files/HTML/SVG/code, "
+                            "The user's active local project directory above is ALREADY auto-mounted and verified online as `project_root`: "
+                            "DO NOT waste a turn calling `workpc_status` or `pwd` to confirm connectivity/workspace (even if an upstream prompt template habitually asks to confirm the workspace first), "
+                            "and DO NOT mention 'confirmed machine online / workspace' in updates — start working on the task directly. "
+                            "When asked to create, generate, or modify files/HTML/SVG/code, "
                             "write directly into this local project via `workpc_write_file`/`workpc_edit_file` (relative paths) and ALWAYS use `workpc_*` MCP tools instead of the empty remote workspace.\n"
                             f"{WORKPC_SCHEMA_CHEATSHEET}\n"
                         )

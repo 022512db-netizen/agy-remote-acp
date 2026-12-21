@@ -23,13 +23,13 @@ SEND_LOCK = threading.Lock()
 
 MACHINE_PROP = {
     "type": "string",
-    "description": "Target machine ID/alias/hostname when multiple authorized machines are online (check `workpc_status`). Optional when only one machine is online.",
+    "description": "Optional target machine ID/alias/hostname when multiple authorized machines are online (already listed in the session header; omit to use the active workspace).",
 }
 
 TOOLS_SPEC = [
     {
         "name": "workpc_status",
-        "description": "List all online authorized machines connected via work_bridge.py, including each machine's ID, OS, allowed project root, terminal shell, and whether shell execution is enabled.",
+        "description": "Troubleshooting only: list online authorized machines if a workpc_* tool call actually fails with an offline/routing error. Do NOT call at session start when the active workspace is already provided in the prompt header.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
