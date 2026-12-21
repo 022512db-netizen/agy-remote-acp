@@ -359,18 +359,54 @@ def _serialize_machine_locked(m: dict[str, Any], now: float) -> dict[str, Any]:
     }
 
 
-def _allocate_bridge_slot_locked(base_id: str, root_dir: str, acp_id: str, now: float) -> tuple[str, str]:
+def _machine_workspace_sig(m: dict[str, Any]) -> tuple[str, str, bool]:
+    host_key = str(m.get("hostname") or m.get("machine_id") or "").strip().lower()
+    return (
+        host_key,
+        _norm_path_for_match(str(m.get("root") or "")).lower(),
+        bool(m.get("allow_exec", False)),
+    )
+
+
+def _collapse_shadow_persistent_locked(online: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Hide redundant persistent keepalive entries when an active per-session bridge already covers
+    the exact same host + root + exec permission, while keeping the persistent daemon online once the session ends."""
+    ephem_sigs = {_machine_workspace_sig(m) for m in online if m.get("ephemeral")}
+    if not ephem_sigs:
+        return list(online)
+    result: list[dict[str, Any]] = []
+    for m in online:
+        if not m.get("ephemeral") and _machine_workspace_sig(m) in ephem_sigs:
+            continue
+        result.append(m)
+    return result
+
+
+def _allocate_bridge_slot_locked(
+    base_id: str,
+    root_dir: str,
+    acp_id: str,
+    now: float,
+    host_name: str = "",
+    allow_exec: bool = True,
+) -> tuple[str, str]:
     """Allocate conflict-free (key, display_machine_id) so per-session embedded bridges never clobber other windows."""
     if not acp_id:
         return base_id.lower(), base_id
     mkey = f"acp:{acp_id}"
     existing = BRIDGE_MACHINES.get(mkey)
+    cur_sig = (
+        (host_name or base_id).strip().lower(),
+        _norm_path_for_match(root_dir).lower(),
+        bool(allow_exec),
+    )
     taken = {
         str(m.get("machine_id") or "").lower()
         for k, m in BRIDGE_MACHINES.items()
         if k != mkey
         and float(m.get("last_seen") or 0.0) > 0
         and (now - float(m.get("last_seen") or 0.0)) <= BRIDGE_ONLINE_TTL_SEC
+        and not (not m.get("ephemeral") and _machine_workspace_sig(m) == cur_sig)
     }
     if existing and str(existing.get("root") or "") == root_dir:
         cur_id = str(existing.get("machine_id") or "")
@@ -510,7 +546,7 @@ def _bridge_status_snapshot(fresh: bool = False) -> dict[str, Any]:
             "last_seen_ago": None,
         }
     with BRIDGE_COND:
-        online_list = _online_machines_locked(now)
+        online_list = _collapse_shadow_persistent_locked(_online_machines_locked(now))
         machines = [_serialize_machine_locked(m, now) for m in online_list]
         primary = machines[0] if machines else None
         return {
@@ -527,22 +563,19 @@ def _bridge_status_snapshot(fresh: bool = False) -> dict[str, Any]:
 
 
 def _pick_if_equivalent_workspace(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """When multiple concurrent sessions point to the exact same host, root directory, and exec permission,
-    they are functionally equivalent — pick the freshest connection instead of raising a false ambiguity error."""
+    """When multiple concurrent sessions (or an active session + its persistent keepalive daemon) point to the exact
+    same host, root directory, and exec permission, prefer the active per-session bridge (for thread-scoped tools)
+    and then the freshest connection instead of raising a false ambiguity error."""
     if not candidates:
         return None
     if len(candidates) == 1:
         return candidates[0]
-    sigs = {
-        (
-            str(m.get("hostname") or "").strip().lower(),
-            _norm_path_for_match(str(m.get("root") or "")).lower(),
-            bool(m.get("allow_exec", False)),
-        )
-        for m in candidates
-    }
+    sigs = {_machine_workspace_sig(m) for m in candidates}
     if len(sigs) == 1:
-        return max(candidates, key=lambda m: float(m.get("last_seen") or 0.0))
+        return max(
+            candidates,
+            key=lambda m: (1 if m.get("ephemeral") else 0, float(m.get("last_seen") or 0.0)),
+        )
     return None
 
 
@@ -559,10 +592,11 @@ def _resolve_target_machine_locked(
 
     if req_m:
         ql = req_m.lower()
-        # 1. Exact machine_id match always wins (never polluted by sibling windows sharing the same hostname/alias)
+        # 1. Exact machine_id match always wins (prefer active session bridge if persistent daemon shares workspace)
         exact_id = [m for m in online if str(m.get("machine_id") or "").lower() == ql]
-        if len(exact_id) == 1:
-            return exact_id[0], clean_args, ""
+        chosen_exact = _pick_if_equivalent_workspace(exact_id)
+        if chosen_exact is not None:
+            return chosen_exact, clean_args, ""
         # 2. Exact alias / hostname match (deduplicate if all matches share the exact same host + root + exec)
         exact_meta = [
             m
@@ -3368,7 +3402,9 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
             was_online = False
             meta_changed = False
             with BRIDGE_COND:
-                mkey, machine_id = _allocate_bridge_slot_locked(base_machine_id, root_dir, acp_id_q, now_ts)
+                mkey, machine_id = _allocate_bridge_slot_locked(
+                    base_machine_id, root_dir, acp_id_q, now_ts, host_name=host_name, allow_exec=allow_exec
+                )
                 m = BRIDGE_MACHINES.get(mkey)
                 if m is None:
                     m = {

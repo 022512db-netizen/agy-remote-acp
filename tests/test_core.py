@@ -731,6 +731,7 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
                     enabled=True,
                     machine_name="dev-laptop",
                     allow_exec=True,
+                    keepalive_daemon=False,
                 )
                 try:
                     bridge.ensure_attached("acp11112222", tmpdir, wait_ready_sec=3.0)
@@ -754,6 +755,7 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
                             enabled=True,
                             machine_name="dev-laptop",
                             allow_exec=True,
+                            keepalive_daemon=False,
                         )
                         try:
                             bridge2.ensure_attached("acp33334444", tmpdir2, wait_ready_sec=3.0)
@@ -1346,7 +1348,7 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
             proj_b = wa.Path(d_proj_b).resolve()
             registered: list[wa.Path] = []
 
-            bridge = wa.EmbeddedBridge("https://example.invalid", "tok_test", enabled=True)
+            bridge = wa.EmbeddedBridge("https://example.invalid", "tok_test", enabled=True, keepalive_daemon=False)
             with mock.patch.object(bridge, "_register_once", side_effect=lambda r, _a: (registered.append(r) or True)), \
                  mock.patch.object(bridge, "_poll_loop", return_value=None):
                 # 1. session/new mounts proj_a
@@ -1364,6 +1366,216 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
                 self.assertEqual(bridge._root, proj_b)
                 self.assertEqual(registered, [proj_a, proj_b])
             bridge.stop()
+
+    def test_server_collapses_shadow_persistent_bridge_and_prefers_active_session(self) -> None:
+        import time
+
+        now = time.time()
+        with srv.BRIDGE_COND:
+            old_machines = dict(srv.BRIDGE_MACHINES)
+            srv.BRIDGE_MACHINES.clear()
+            try:
+                mkey_p, mid_p = srv._allocate_bridge_slot_locked(
+                    "MyMac", "/proj/demo", "", now, host_name="MyMac.local", allow_exec=True
+                )
+                self.assertEqual(mid_p, "MyMac")
+                srv.BRIDGE_MACHINES[mkey_p] = {
+                    "key": mkey_p,
+                    "machine_id": mid_p,
+                    "alias": "MyMac",
+                    "bridge_id": "keepalive-111",
+                    "hostname": "MyMac.local",
+                    "os": "Darwin 27.2.0",
+                    "root": "/proj/demo",
+                    "allow_exec": True,
+                    "shell": "bash",
+                    "acp_id": "",
+                    "ephemeral": False,
+                    "first_seen": now - 10,
+                    "last_seen": now,
+                    "queue": [],
+                }
+                # Active per-session bridge on the same host + root keeps clean display name
+                mkey_e, mid_e = srv._allocate_bridge_slot_locked(
+                    "MyMac", "/proj/demo", "acp1234567890ab", now, host_name="MyMac.local", allow_exec=True
+                )
+                self.assertEqual(mid_e, "MyMac")
+                srv.BRIDGE_MACHINES[mkey_e] = {
+                    "key": mkey_e,
+                    "machine_id": mid_e,
+                    "alias": "MyMac",
+                    "bridge_id": "sess-222",
+                    "hostname": "MyMac.local",
+                    "os": "Darwin 27.2.0",
+                    "root": "/proj/demo",
+                    "allow_exec": True,
+                    "shell": "bash",
+                    "acp_id": "acp1234567890ab",
+                    "ephemeral": True,
+                    "first_seen": now - 1,
+                    "last_seen": now - 0.5,
+                    "queue": [],
+                }
+                online_raw = srv._online_machines_locked(now)
+                collapsed = srv._collapse_shadow_persistent_locked(online_raw)
+                self.assertEqual(len(collapsed), 1)
+                self.assertTrue(collapsed[0]["ephemeral"])
+
+                # Both implicit and explicit machine_id calls prefer the active session bridge (needed by workpc_alma_task)
+                chosen_explicit, _, err1 = srv._resolve_target_machine_locked(online_raw, "MyMac", {"path": "a.txt"})
+                self.assertEqual(err1, "")
+                self.assertIsNotNone(chosen_explicit)
+                self.assertEqual(chosen_explicit["bridge_id"], "sess-222")
+
+                chosen_implicit, _, err2 = srv._resolve_target_machine_locked(online_raw, "", {"path": "a.txt"})
+                self.assertEqual(err2, "")
+                self.assertIsNotNone(chosen_implicit)
+                self.assertEqual(chosen_implicit["bridge_id"], "sess-222")
+            finally:
+                srv.BRIDGE_MACHINES.clear()
+                srv.BRIDGE_MACHINES.update(old_machines)
+
+    def test_keepalive_daemon_auto_spawn_hot_switch_reconnect_and_stop(self) -> None:
+        from pathlib import Path
+        import subprocess
+        import sys
+        import threading
+        import time
+
+        old_tok = srv.TOKEN
+        old_bridge_url = srv.BRIDGE_STATUS_URL
+        with srv.BRIDGE_COND:
+            old_machines = dict(srv.BRIDGE_MACHINES)
+            srv.BRIDGE_MACHINES.clear()
+        srv.TOKEN = "tok-keepalive-daemon-test-999"
+        srv.BRIDGE_STATUS_URL = ""
+
+        httpd = srv.ReusableThreadingHTTPServer(("127.0.0.1", 0), srv.RemoteACPHandler)
+        port = httpd.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+
+        with tempfile.TemporaryDirectory() as d_state, \
+             tempfile.TemporaryDirectory() as d_proj_a, \
+             tempfile.TemporaryDirectory() as d_proj_b:
+            proj_a = Path(d_proj_a).resolve()
+            proj_b = Path(d_proj_b).resolve()
+            (proj_a / "a.txt").write_text("HELLO_PROJECT_A\n", encoding="utf-8")
+            (proj_b / "b.txt").write_text("HELLO_PROJECT_B\n", encoding="utf-8")
+
+            env = dict(os.environ)
+            env["AGY_BRIDGE_STATE_DIR"] = d_state
+            env["AGY_ACP_URL"] = base_url
+            env["AGY_ACP_TOKEN"] = srv.TOKEN
+            env.pop("AGY_BRIDGE_NO_KEEPALIVE", None)
+            script = str(ROOT / "work_acp.py")
+            try:
+                # 1. Start keep-alive daemon in proj_a
+                r1 = subprocess.run(
+                    [sys.executable, script, "--bridge-start", "--bridge-name", "TestKeepAlive", "--cwd", str(proj_a)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+                self.assertIn("运行中", r1.stdout)
+
+                # Wait until server sees persistent machine online in proj_a
+                deadline = time.monotonic() + 6.0
+                snap: dict = {}
+                while time.monotonic() < deadline:
+                    snap = srv._bridge_status_snapshot(fresh=True)
+                    if snap.get("online") and snap.get("root") == str(proj_a):
+                        break
+                    time.sleep(0.15)
+                self.assertTrue(snap.get("online"), snap)
+                self.assertEqual(snap.get("root"), str(proj_a))
+                self.assertFalse(snap["machines"][0]["ephemeral"])
+
+                ok_a, out_a = srv._dispatch_bridge_call("workpc_read_file", {"path": "a.txt"}, timeout_sec=10.0, target_machine="TestKeepAlive")
+                self.assertTrue(ok_a, out_a)
+                self.assertIn("HELLO_PROJECT_A", out_a)
+
+                pid_files = list(Path(d_state).glob("daemon-*.pid"))
+                self.assertEqual(len(pid_files), 1)
+                pid_1 = json.loads(pid_files[0].read_text(encoding="utf-8"))["pid"]
+
+                # 2. Hot-switch workspace to proj_b — single daemon PID must stay unchanged (lock prevents duplicates)
+                r2 = subprocess.run(
+                    [sys.executable, script, "--bridge-start", "--bridge-name", "TestKeepAlive", "--cwd", str(proj_b)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    snap = srv._bridge_status_snapshot(fresh=True)
+                    if snap.get("online") and snap.get("root") == str(proj_b):
+                        break
+                    time.sleep(0.15)
+                self.assertEqual(snap.get("root"), str(proj_b))
+                pid_2 = json.loads(pid_files[0].read_text(encoding="utf-8"))["pid"]
+                self.assertEqual(pid_1, pid_2)
+
+                ok_b, out_b = srv._dispatch_bridge_call("workpc_read_file", {"path": "b.txt"}, timeout_sec=10.0, target_machine="TestKeepAlive")
+                self.assertTrue(ok_b, out_b)
+                self.assertIn("HELLO_PROJECT_B", out_b)
+
+                # 2.5 Simulate server restart / network drop — daemon MUST auto-reconnect cleanly
+                with srv.BRIDGE_COND:
+                    srv.BRIDGE_MACHINES.clear()
+                    srv.BRIDGE_COND.notify_all()
+                httpd.shutdown()
+                httpd.server_close()
+                time.sleep(0.5)
+                httpd = srv.ReusableThreadingHTTPServer(("127.0.0.1", port), srv.RemoteACPHandler)
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+
+                deadline = time.monotonic() + 10.0
+                snap = {}
+                while time.monotonic() < deadline:
+                    snap = srv._bridge_status_snapshot(fresh=True)
+                    if snap.get("online") and snap.get("root") == str(proj_b):
+                        break
+                    time.sleep(0.2)
+                self.assertTrue(snap.get("online"), f"daemon failed to auto-reconnect: {snap}")
+                ok_r, out_r = srv._dispatch_bridge_call("workpc_read_file", {"path": "b.txt"}, timeout_sec=10.0, target_machine="TestKeepAlive")
+                self.assertTrue(ok_r, out_r)
+                self.assertIn("HELLO_PROJECT_B", out_r)
+
+                # 3. Stop daemon cleanly and confirm immediate disconnect on server
+                r3 = subprocess.run(
+                    [sys.executable, script, "--bridge-stop"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+                self.assertIn("已停止 1 个", r3.stdout)
+
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    snap = srv._bridge_status_snapshot(fresh=True)
+                    if not snap.get("online"):
+                        break
+                    time.sleep(0.1)
+                self.assertFalse(snap.get("online"), snap)
+            finally:
+                subprocess.run([sys.executable, script, "--bridge-stop"], env=env, capture_output=True, timeout=10)
+                httpd.shutdown()
+                httpd.server_close()
+                srv.TOKEN = old_tok
+                srv.BRIDGE_STATUS_URL = old_bridge_url
+                with srv.BRIDGE_COND:
+                    srv.BRIDGE_MACHINES.clear()
+                    srv.BRIDGE_MACHINES.update(old_machines)
 
 
 if __name__ == "__main__":

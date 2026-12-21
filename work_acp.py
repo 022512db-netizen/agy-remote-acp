@@ -6,15 +6,22 @@ Supports two modes over pure standard HTTPS (port 443, firewall-friendly, Window
 
 1. Standard ACP stdio proxy mode (default — plug directly into Alma, T3 Code, Zed, or any ACP host):
      AGY_ACP_URL=https://agy.example.com AGY_ACP_TOKEN=<YOUR_TOKEN> python work_acp.py
-   When a session opens or a prompt arrives, this client automatically attaches a scoped local tool bridge
-   for the active workspace directory (`cwd`), and cleanly disconnects it when the session closes.
+   When a session opens or a prompt arrives, this client attaches a scoped local tool bridge for the active
+   workspace (`cwd`) AND automatically starts a silent background keep-alive bridge daemon so this machine
+   stays online between tasks, auto-reconnects after network drops/sleep, and hot-switches workspace roots.
 
 2. Direct headless ACP subagent mode (-p / --prompt):
      python work_acp.py --model gemini-4-neon --effort xhigh -p "Check my code and fix the bug"
      python work_acp.py --model gemini-4-carbon --effort high --session <ID> --json -p "Continue"
 
+3. Keep-alive daemon management (all optional; auto-started on first request):
+     python work_acp.py --bridge-start   # Start background keep-alive bridge immediately
+     python work_acp.py --bridge-status  # Show keep-alive bridge status
+     python work_acp.py --bridge-stop    # Gracefully stop background keep-alive bridge
+
 Optional flags (none required for daily use):
   --no-bridge          Disable automatic local tool bridge (pure chat without local workspace access)
+  --no-keepalive       Keep bridge scoped only to the current session (do not spawn background daemon)
   --bridge-root <DIR>  Lock built-in bridge to a fixed root directory instead of following session cwd
   --bridge-name <NAME> Custom machine alias shown on dashboard (defaults to local hostname)
   --no-exec            Allow local file read/write/search only; disable shell command execution
@@ -27,6 +34,7 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import fnmatch
+import hashlib
 import http.client
 import io
 import json
@@ -877,8 +885,231 @@ class _KeepAlivePool:
             self._safe_close(conn)
 
 
+def _daemon_state_dir() -> Path:
+    custom = (os.environ.get("AGY_BRIDGE_STATE_DIR") or "").strip()
+    if custom:
+        return Path(custom).expanduser().resolve()
+    return Path.home() / ".config" / "agy-mcp-remote" / "daemons"
+
+
+def _daemon_key(base_url: str, machine_name: str) -> str:
+    raw = f"{base_url.strip().rstrip('/').lower()}|{(machine_name or '').strip().lower()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _daemon_paths(base_url: str, machine_name: str) -> tuple[str, Path, Path, Path]:
+    key = _daemon_key(base_url, machine_name)
+    sdir = _daemon_state_dir()
+    return key, sdir / f"daemon-{key}.json", sdir / f"daemon-{key}.lock", sdir / f"daemon-{key}.pid"
+
+
+def _current_script_info() -> tuple[str, float]:
+    try:
+        p = Path(__file__).resolve()
+        if p.is_file():
+            return str(p), float(p.stat().st_mtime)
+    except Exception:
+        pass
+    return "", 0.0
+
+
+def _write_json_private(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        if os.name != "nt":
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+        else:
+            tmp.write_bytes(payload)
+        for attempt in range(4):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.03 * (attempt + 1))
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _read_json_safe(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _acquire_daemon_lock(lock_path: Path) -> Any:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(lock_path, "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write(b"0")
+                f.flush()
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except Exception:
+        try:
+            f.close()
+        except Exception:
+            pass
+        return None
+
+
+def _release_daemon_lock(lock_handle: Any) -> None:
+    if lock_handle is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_handle.seek(0)
+            msvcrt.locking(lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        lock_handle.close()
+    except Exception:
+        pass
+
+
+def _is_daemon_lock_held(lock_path: Path) -> bool:
+    if not lock_path.exists():
+        return False
+    h = _acquire_daemon_lock(lock_path)
+    if h is None:
+        return True
+    _release_daemon_lock(h)
+    return False
+
+
+def _daemon_python_executable() -> str:
+    exe = sys.executable or "python3"
+    if os.name == "nt":
+        cand = Path(exe).with_name("pythonw.exe")
+        if cand.is_file():
+            return str(cand)
+    return exe
+
+
+def _spawn_background_daemon(script_path: str, state_path: Path) -> bool:
+    if not script_path or not Path(script_path).is_file():
+        return False
+    cmd = [_daemon_python_executable(), script_path, "--bridge-daemon", "--state-file", str(state_path)]
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(cmd, **kwargs)
+        return True
+    except Exception:
+        return False
+
+
+def ensure_keepalive_daemon(
+    base_url: str,
+    token: str,
+    root: Path,
+    *,
+    machine_name: str = "",
+    allow_exec: bool = True,
+    shell_opt: str = "auto",
+    spawn_if_needed: bool = True,
+) -> Path | None:
+    """Persist latest workspace/config to a private state file and lazily ensure a single silent
+    background keep-alive bridge daemon is running (auto-reconnecting & hot-switching workspace root)."""
+    clean_url = (base_url or "").strip().rstrip("/")
+    clean_tok = (token or "").strip()
+    if not clean_url or not clean_tok:
+        return None
+    hostname = socket.gethostname()
+    clean_host = hostname[:-6] if hostname.lower().endswith(".local") else hostname
+    mname = (machine_name or "").strip() or clean_host
+    key, state_path, lock_path, pid_path = _daemon_paths(clean_url, mname)
+    script_path, script_mtime = _current_script_info()
+    state = {
+        "version": 1,
+        "bridge_id": f"keepalive-{key}",
+        "base_url": clean_url,
+        "token": clean_tok,
+        "machine_name": mname,
+        "root": str(root),
+        "allow_exec": bool(allow_exec),
+        "shell_opt": shell_opt or "auto",
+        "script_path": script_path,
+        "script_mtime": script_mtime,
+        "stop_requested": False,
+        "updated_at": time.time(),
+    }
+    try:
+        _write_json_private(state_path, state)
+    except Exception:
+        return None
+
+    if not spawn_if_needed or not script_path:
+        return state_path
+
+    running = _is_daemon_lock_held(lock_path)
+    if running:
+        pid_info = _read_json_safe(pid_path) or {}
+        old_mtime = float(pid_info.get("script_mtime") or 0.0)
+        old_script = str(pid_info.get("script_path") or "")
+        # If the user upgraded this script file, let the old daemon gracefully hand off and spawn the new one
+        if old_script == script_path and old_mtime > 0 and abs(script_mtime - old_mtime) > 0.5:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and _is_daemon_lock_held(lock_path):
+                time.sleep(0.1)
+            if not _is_daemon_lock_held(lock_path):
+                _spawn_background_daemon(script_path, state_path)
+        return state_path
+
+    _spawn_background_daemon(script_path, state_path)
+    return state_path
+
+
 class EmbeddedBridge:
-    """Automatic per-session local tool bridge embedded directly inside work_acp.py."""
+    """Automatic local tool bridge embedded directly inside work_acp.py (supports both scoped per-session
+    and persistent auto-reconnecting keep-alive daemon modes)."""
 
     def __init__(
         self,
@@ -891,19 +1122,27 @@ class EmbeddedBridge:
         allow_exec: bool = True,
         shell_opt: str = "auto",
         http_pool: _KeepAlivePool | None = None,
+        ephemeral: bool = True,
+        fixed_bridge_id: str | None = None,
+        keepalive_daemon: bool = True,
+        state_file: Path | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token.strip()
         self.enabled = enabled
         self.fixed_root = Path(fixed_root).expanduser().resolve() if fixed_root else None
         self.allow_exec = allow_exec
-        self.bridge_id = uuid.uuid4().hex[:12]
+        self.shell_opt = shell_opt or "auto"
+        self.ephemeral = bool(ephemeral)
+        self.keepalive_daemon = bool(keepalive_daemon) and self.ephemeral
+        self.state_file = state_file
+        self.bridge_id = (fixed_bridge_id or "").strip() or uuid.uuid4().hex[:12]
         self.hostname = socket.gethostname()
         clean_host = self.hostname[:-6] if self.hostname.lower().endswith(".local") else self.hostname
         self.machine_name = (machine_name or "").strip() or clean_host
         self.os_name = f"{platform.system()} {platform.release()}".strip()
         try:
-            self.shell_name, self.shell_exe = resolve_shell(shell_opt)
+            self.shell_name, self.shell_exe = resolve_shell(self.shell_opt)
         except Exception:
             self.shell_name, self.shell_exe = ("cmd" if os.name == "nt" else "sh"), None
 
@@ -918,6 +1157,7 @@ class EmbeddedBridge:
         self._stop_event = threading.Event()
         self._ready_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._daemon_synced_root: Path | None = None
 
     def _pick_root(self, candidate_cwd: str | None, current_root: Path | None = None) -> Path | None:
         if self.fixed_root is not None:
@@ -948,7 +1188,7 @@ class EmbeddedBridge:
             "allow_exec": "1" if self.allow_exec else "0",
             "shell": self.shell_name,
             "bridge_id": self.bridge_id,
-            "ephemeral": "1",
+            "ephemeral": "1" if self.ephemeral else "0",
             "wait": str(max(0, int(wait_sec))),
         }
         if batch:
@@ -1032,6 +1272,7 @@ class EmbeddedBridge:
 
     def _poll_loop(self) -> None:
         backoff = 1.0
+        unauth_streak = 0
         poll_conn: http.client.HTTPConnection | None = None
         try:
             while not self._stop_event.is_set():
@@ -1042,6 +1283,7 @@ class EmbeddedBridge:
                     self._stop_event.wait(0.5)
                     continue
                 url = self._build_poll_url(root, acp_id, wait_sec=25, batch=True)
+                req_start = time.monotonic()
                 try:
                     if self._http_pool.can_keepalive():
                         reused = poll_conn is not None
@@ -1070,7 +1312,13 @@ class EmbeddedBridge:
                             raise
                     else:
                         status, raw = self._http_pool.request("GET", url, headers=self._headers(), timeout=35.0)
+                    # Sleep/wake recovery: if wall-clock jumped well past poll timeout, drop stale pooled sockets
+                    if (time.monotonic() - req_start) > 45.0:
+                        _KeepAlivePool._safe_close(poll_conn)
+                        poll_conn = None
+                        self._http_pool.close_all()
                     backoff = 1.0
+                    unauth_streak = 0
                     self._ready_event.set()
                     if status == 204 or not raw:
                         continue
@@ -1079,19 +1327,61 @@ class EmbeddedBridge:
                     _KeepAlivePool._safe_close(poll_conn)
                     poll_conn = None
                     if e.code == 401:
+                        if not self.ephemeral and self.state_file is not None:
+                            # Persistent daemon: check if token was rotated in state file before giving up
+                            st = _read_json_safe(self.state_file)
+                            new_tok = str((st or {}).get("token") or "").strip()
+                            if new_tok and new_tok != self.token:
+                                with self._lock:
+                                    self.token = new_tok
+                                unauth_streak = 0
+                                backoff = 1.0
+                                continue
+                            unauth_streak += 1
+                            if unauth_streak < 20:
+                                self._stop_event.wait(15.0)
+                                continue
                         sys.stderr.write("[work_acp] 内置桥接鉴权失败（HTTP 401），已停止自动桥接。\n")
                         sys.stderr.flush()
                         self._ready_event.set()
                         return
+                    self._http_pool.close_all()
                     self._stop_event.wait(backoff)
-                    backoff = min(8.0, backoff * 1.5)
+                    backoff = min(10.0, backoff * 1.5)
                 except Exception:
                     _KeepAlivePool._safe_close(poll_conn)
                     poll_conn = None
+                    self._http_pool.close_all()
                     self._stop_event.wait(backoff)
-                    backoff = min(8.0, backoff * 1.5)
+                    backoff = min(10.0, backoff * 1.5)
         finally:
             _KeepAlivePool._safe_close(poll_conn)
+
+    def _sync_keepalive_daemon_async(self, root: Path) -> None:
+        if not self.keepalive_daemon:
+            return
+        with self._lock:
+            if self._daemon_synced_root == root:
+                return
+            self._daemon_synced_root = root
+            tok = self.token
+            allow_exec = self.allow_exec
+            shell_opt = self.shell_opt
+            mname = self.machine_name
+            base_url = self.base_url
+        try:
+            self._executor.submit(
+                ensure_keepalive_daemon,
+                base_url,
+                tok,
+                root,
+                machine_name=mname,
+                allow_exec=allow_exec,
+                shell_opt=shell_opt,
+                spawn_if_needed=True,
+            )
+        except Exception:
+            pass
 
     def ensure_attached(self, acp_id: str, cwd: str | None = None, wait_ready_sec: float = 3.0) -> None:
         """Start (or update workspace root of) the embedded bridge and wait for fast registration."""
@@ -1122,6 +1412,9 @@ class EmbeddedBridge:
             cur_acp = self._acp_id
             cur_root = self._root
 
+        if cur_root is not None:
+            self._sync_keepalive_daemon_async(cur_root)
+
         if need_register and cur_root is not None:
             if self._register_once(cur_root, cur_acp):
                 self._ready_event.set()
@@ -1134,7 +1427,42 @@ class EmbeddedBridge:
         if wait_ready_sec > 0 and not self._ready_event.is_set():
             self._ready_event.wait(timeout=wait_ready_sec)
 
-    def stop(self) -> None:
+    def update_runtime_config(
+        self,
+        *,
+        root: Path | None = None,
+        token: str | None = None,
+        allow_exec: bool | None = None,
+        shell_opt: str | None = None,
+    ) -> bool:
+        """Hot-update workspace root / token / exec settings for a running keep-alive daemon."""
+        changed = False
+        with self._lock:
+            if self._stopped:
+                return False
+            if root is not None and root.is_dir() and self._root != root:
+                self._root = root
+                changed = True
+            if isinstance(token, str) and token.strip() and token.strip() != self.token:
+                self.token = token.strip()
+                changed = True
+            if allow_exec is not None and bool(allow_exec) != self.allow_exec:
+                self.allow_exec = bool(allow_exec)
+                changed = True
+            if isinstance(shell_opt, str) and shell_opt.strip() and shell_opt.strip() != self.shell_opt:
+                self.shell_opt = shell_opt.strip()
+                try:
+                    self.shell_name, self.shell_exe = resolve_shell(self.shell_opt)
+                except Exception:
+                    pass
+                changed = True
+            cur_root = self._root
+            cur_acp = self._acp_id
+        if changed and cur_root is not None:
+            self._register_once(cur_root, cur_acp)
+        return changed
+
+    def stop(self, *, disconnect: bool = True) -> None:
         with self._lock:
             was_started = self._started
             if self._stopped:
@@ -1143,7 +1471,7 @@ class EmbeddedBridge:
             acp_id = self._acp_id
         self._stop_event.set()
         self._ready_event.set()
-        if was_started:
+        if was_started and disconnect:
             q = urllib.parse.urlencode({"bridge_id": self.bridge_id, "acp_id": acp_id})
             try:
                 self._http_pool.request(
@@ -1160,6 +1488,246 @@ class EmbeddedBridge:
             pass
         if self._owns_pool:
             self._http_pool.close_all()
+
+
+def run_bridge_daemon(
+    *,
+    state_file: Path | None = None,
+    base_url: str = "",
+    token: str = "",
+    root_dir: str = "",
+    machine_name: str = "",
+    allow_exec: bool = True,
+    shell_opt: str = "auto",
+) -> int:
+    """Run the persistent, auto-reconnecting keep-alive local tool bridge daemon."""
+    if state_file is not None:
+        st = _read_json_safe(state_file)
+        if not st:
+            sys.stderr.write(f"[work_acp] 常驻桥接状态文件不存在或无效：{state_file}\n")
+            return 2
+        base_url = str(st.get("base_url") or base_url).strip().rstrip("/")
+        token = str(st.get("token") or token).strip()
+        root_dir = str(st.get("root") or root_dir or os.getcwd()).strip()
+        machine_name = str(st.get("machine_name") or machine_name).strip()
+        allow_exec = bool(st.get("allow_exec", allow_exec))
+        shell_opt = str(st.get("shell_opt") or shell_opt or "auto").strip()
+    else:
+        base_url = (base_url or "").strip().rstrip("/")
+        token = (token or "").strip()
+        root_dir = (root_dir or os.getcwd()).strip()
+        if not base_url or not token:
+            sys.stderr.write("[work_acp] 启动常驻桥接需要提供服务地址与访问密钥。\n")
+            return 2
+
+    hostname = socket.gethostname()
+    clean_host = hostname[:-6] if hostname.lower().endswith(".local") else hostname
+    mname = machine_name or clean_host
+    key, default_state_path, lock_path, pid_path = _daemon_paths(base_url, mname)
+    active_state_path = state_file or default_state_path
+    my_script_path, my_script_mtime = _current_script_info()
+
+    lock_handle = _acquire_daemon_lock(lock_path)
+    if lock_handle is None:
+        return 0
+
+    root_path = Path(root_dir).expanduser().resolve()
+    if not root_path.is_dir():
+        root_path = Path.cwd().resolve()
+
+    if state_file is None:
+        try:
+            _write_json_private(
+                active_state_path,
+                {
+                    "version": 1,
+                    "bridge_id": f"keepalive-{key}",
+                    "base_url": base_url,
+                    "token": token,
+                    "machine_name": mname,
+                    "root": str(root_path),
+                    "allow_exec": bool(allow_exec),
+                    "shell_opt": shell_opt,
+                    "script_path": my_script_path,
+                    "script_mtime": my_script_mtime,
+                    "stop_requested": False,
+                    "updated_at": time.time(),
+                },
+            )
+        except Exception:
+            pass
+
+    def _write_pid(cur_root: Path) -> None:
+        try:
+            _write_json_private(
+                pid_path,
+                {
+                    "pid": os.getpid(),
+                    "bridge_id": f"keepalive-{key}",
+                    "base_url": base_url,
+                    "machine_name": mname,
+                    "root": str(cur_root),
+                    "script_path": my_script_path,
+                    "script_mtime": my_script_mtime,
+                    "started_at": time.time(),
+                },
+            )
+        except Exception:
+            pass
+
+    _write_pid(root_path)
+    bridge = EmbeddedBridge(
+        base_url,
+        token,
+        enabled=True,
+        fixed_root=None,
+        machine_name=mname,
+        allow_exec=allow_exec,
+        shell_opt=shell_opt,
+        ephemeral=False,
+        fixed_bridge_id=f"keepalive-{key}",
+        keepalive_daemon=False,
+        state_file=active_state_path,
+    )
+
+    disconnect_on_exit = {"value": True}
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        bridge._stop_event.set()
+
+    signal.signal(signal.SIGINT, _on_sig)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_sig)
+
+    last_mtime_ns = 0
+    try:
+        last_mtime_ns = active_state_path.stat().st_mtime_ns
+    except OSError:
+        pass
+
+    def _watch_state() -> None:
+        nonlocal last_mtime_ns
+        while not bridge._stop_event.is_set():
+            bridge._stop_event.wait(1.0)
+            if bridge._stop_event.is_set():
+                break
+            try:
+                cur_mtime_ns = active_state_path.stat().st_mtime_ns
+            except OSError:
+                continue
+            if cur_mtime_ns == last_mtime_ns:
+                continue
+            last_mtime_ns = cur_mtime_ns
+            st_now = _read_json_safe(active_state_path)
+            if not st_now:
+                continue
+            if st_now.get("stop_requested"):
+                disconnect_on_exit["value"] = True
+                bridge._stop_event.set()
+                return
+            # Graceful upgrade handoff if the script file on disk was replaced with a newer copy
+            st_script = str(st_now.get("script_path") or "")
+            st_mtime = float(st_now.get("script_mtime") or 0.0)
+            if my_script_path and st_script == my_script_path and st_mtime > 0 and abs(st_mtime - my_script_mtime) > 0.5:
+                disconnect_on_exit["value"] = False
+                bridge._stop_event.set()
+                return
+            raw_root = str(st_now.get("root") or "").strip()
+            new_root: Path | None = None
+            if raw_root:
+                try:
+                    cand = Path(raw_root).expanduser().resolve()
+                    if cand.is_dir():
+                        new_root = cand
+                except Exception:
+                    pass
+            changed = bridge.update_runtime_config(
+                root=new_root,
+                token=str(st_now.get("token") or "").strip() or None,
+                allow_exec=bool(st_now.get("allow_exec", bridge.allow_exec)),
+                shell_opt=str(st_now.get("shell_opt") or "").strip() or None,
+            )
+            if changed and new_root is not None:
+                _write_pid(new_root)
+
+    watcher = threading.Thread(target=_watch_state, daemon=True)
+    watcher.start()
+    try:
+        bridge.ensure_attached("", str(root_path), wait_ready_sec=0.0)
+        if bridge._thread is not None:
+            while bridge._thread.is_alive() and not bridge._stop_event.is_set():
+                bridge._thread.join(timeout=1.0)
+    finally:
+        bridge.stop(disconnect=disconnect_on_exit["value"])
+        try:
+            if pid_path.exists():
+                cur_pid = (_read_json_safe(pid_path) or {}).get("pid")
+                if cur_pid == os.getpid():
+                    pid_path.unlink()
+        except OSError:
+            pass
+        _release_daemon_lock(lock_handle)
+    return 0
+
+
+def cmd_bridge_status() -> int:
+    sdir = _daemon_state_dir()
+    files = sorted(sdir.glob("daemon-*.json")) if sdir.is_dir() else []
+    if not files:
+        print("当前本机没有配置过常驻保活桥接。")
+        return 0
+    any_running = False
+    for sf in files:
+        st = _read_json_safe(sf) or {}
+        key = sf.stem.replace("daemon-", "", 1)
+        lock_path = sdir / f"daemon-{key}.lock"
+        pid_path = sdir / f"daemon-{key}.pid"
+        running = _is_daemon_lock_held(lock_path)
+        pid_info = _read_json_safe(pid_path) or {}
+        if running:
+            any_running = True
+        status_str = f"运行中 (PID={pid_info.get('pid', '?')})" if running else "未运行"
+        print(
+            f"- [{status_str}] machine={st.get('machine_name', '')} | "
+            f"url={st.get('base_url', '')} | root={pid_info.get('root') or st.get('root', '')}"
+        )
+    return 0 if any_running else 1
+
+
+def cmd_bridge_stop() -> int:
+    sdir = _daemon_state_dir()
+    files = sorted(sdir.glob("daemon-*.json")) if sdir.is_dir() else []
+    stopped = 0
+    for sf in files:
+        st = _read_json_safe(sf) or {}
+        key = sf.stem.replace("daemon-", "", 1)
+        lock_path = sdir / f"daemon-{key}.lock"
+        pid_path = sdir / f"daemon-{key}.pid"
+        if not _is_daemon_lock_held(lock_path):
+            continue
+        st["stop_requested"] = True
+        st["updated_at"] = time.time()
+        try:
+            _write_json_private(sf, st)
+        except Exception:
+            pass
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and _is_daemon_lock_held(lock_path):
+            time.sleep(0.1)
+        if _is_daemon_lock_held(lock_path):
+            pid = int((_read_json_safe(pid_path) or {}).get("pid") or 0)
+            if pid > 0:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                time.sleep(0.3)
+        stopped += 1
+    if stopped:
+        print(f"已停止 {stopped} 个后台常驻保活桥接。")
+    else:
+        print("当前没有运行中的后台常驻保活桥接。")
+    return 0
 
 
 # ==============================================================================
@@ -1749,7 +2317,34 @@ def main() -> int:
         default=(os.environ.get("AGY_BRIDGE_SHELL") or "auto"),
         help="Shell for built-in bridge commands (default: auto -> Git Bash on Windows, bash on macOS/Linux)",
     )
+    parser.add_argument(
+        "--no-keepalive",
+        action="store_true",
+        default=_env_truthy("AGY_BRIDGE_NO_KEEPALIVE"),
+        help="Keep bridge scoped only to the current session without spawning a background keep-alive daemon",
+    )
+    parser.add_argument("--bridge-start", action="store_true", help="Start the background keep-alive bridge immediately and exit")
+    parser.add_argument("--bridge-status", action="store_true", help="Show local background keep-alive bridge status and exit")
+    parser.add_argument("--bridge-stop", action="store_true", help="Stop the local background keep-alive bridge and exit")
+    parser.add_argument("--bridge-daemon", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--state-file", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.bridge_status:
+        return cmd_bridge_status()
+    if args.bridge_stop:
+        return cmd_bridge_stop()
+    if args.bridge_daemon:
+        sf = Path(args.state_file).expanduser().resolve() if args.state_file else None
+        return run_bridge_daemon(
+            state_file=sf,
+            base_url=args.url,
+            token=args.token,
+            root_dir=args.bridge_root or args.cwd,
+            machine_name=args.bridge_name,
+            allow_exec=not args.no_exec,
+            shell_opt=args.shell,
+        )
 
     token = (args.token or "").strip()
     if not token:
@@ -1764,6 +2359,23 @@ def main() -> int:
         sys.stderr.write("错误：请通过 --url 或环境变量 AGY_ACP_URL 提供远端服务地址（例如 https://agy.example.com）。\n")
         return 2
 
+    if args.bridge_start:
+        root_p = Path(args.bridge_root or args.cwd).expanduser().resolve()
+        sp = ensure_keepalive_daemon(
+            base_url,
+            token,
+            root_p,
+            machine_name=args.bridge_name,
+            allow_exec=not args.no_exec,
+            shell_opt=args.shell,
+            spawn_if_needed=True,
+        )
+        if sp is None:
+            sys.stderr.write("错误：无法启动后台常驻保活桥接。\n")
+            return 1
+        time.sleep(0.35)
+        return cmd_bridge_status()
+
     http_pool = _KeepAlivePool(base_url)
     client = RemoteACPClient(base_url, token, auto_approve=not args.no_auto_approve, http_pool=http_pool)
     bridge = EmbeddedBridge(
@@ -1775,6 +2387,7 @@ def main() -> int:
         allow_exec=not args.no_exec,
         shell_opt=args.shell,
         http_pool=http_pool,
+        keepalive_daemon=not args.no_keepalive,
     )
 
     def _on_sig(_signum: int, _frame: Any) -> None:
