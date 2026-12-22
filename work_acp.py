@@ -789,27 +789,98 @@ def tool_alma_task(args: dict[str, Any]) -> str:
         raise RuntimeError("未检测到本机 Alma 本地服务地址（ALMA_API_URL）。")
 
     subagent_type = str(args.get("subagent_type") or "coder").strip() or "coder"
+    explicit_agent_id = str(args.get("agent_id") or "").strip()
+    effort = str(args.get("reasoning_effort") or "").strip().lower()
+    valid_efforts = {"off", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+
+    raw_model = str(args.get("model") or "").strip()
+    if "@" in raw_model:
+        m_head, m_tail = raw_model.rsplit("@", 1)
+        if m_tail.strip().lower() in valid_efforts:
+            raw_model = m_head.strip()
+            if not effort:
+                effort = m_tail.strip().lower()
+
+    provider_id = (os.environ.get("ALMA_ACP_PROVIDER_ID") or "").strip()
+    if raw_model and ":" not in raw_model and not provider_id:
+        try:
+            _op0 = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with _op0.open(f"{api_url}/api/threads/{urllib.parse.quote(thread_id, safe='')}", timeout=3) as _tr:
+                _td = json.loads(_tr.read().decode("utf-8", errors="replace"))
+            _tm = str((_td.get("thread") or _td).get("model") or "")
+            if ":" in _tm:
+                provider_id = _tm.split(":", 1)[0].strip()
+        except Exception:
+            pass
+    if raw_model and ":" not in raw_model and provider_id:
+        raw_model = f"{provider_id}:{raw_model}"
+
+    # 读取 Alma 托管角色配置：ACP 供应商模型直接走 model 会被普通校验回落到父会话模型，需映射到绑定角色 agent_id
+    profiles: list[dict[str, Any]] = []
+    try:
+        _op_p = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with _op_p.open(f"{api_url}/api/settings", timeout=2) as _sr:
+            _sd = json.loads(_sr.read().decode("utf-8", errors="replace"))
+        _raw_profiles = ((_sd.get("agents") or {}).get("profiles")) or []
+        if isinstance(_raw_profiles, list):
+            profiles = [p for p in _raw_profiles if isinstance(p, dict) and p.get("enabled") is not False]
+    except Exception:
+        profiles = []
+
+    profile_by_id = {str(p.get("id") or "").strip(): p for p in profiles if str(p.get("id") or "").strip()}
+    resolved_agent_id = ""
+    if explicit_agent_id:
+        resolved_agent_id = explicit_agent_id
+    elif subagent_type in profile_by_id:
+        resolved_agent_id = subagent_type
+    elif raw_model:
+        target_provider = raw_model.split(":", 1)[0].strip() if ":" in raw_model else ""
+        is_acp_model = bool(target_provider and provider_id and target_provider == provider_id)
+        if not is_acp_model and target_provider:
+            try:
+                _op_pv = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with _op_pv.open(f"{api_url}/api/providers", timeout=2) as _pr:
+                    _pd = json.loads(_pr.read().decode("utf-8", errors="replace"))
+                _plist = _pd if isinstance(_pd, list) else (_pd.get("providers") or _pd.get("data") or [])
+                for _pv in _plist:
+                    if isinstance(_pv, dict) and str(_pv.get("id") or "") == target_provider:
+                        if str(_pv.get("type") or "").lower() == "acp":
+                            is_acp_model = True
+                        break
+            except Exception:
+                pass
+        if is_acp_model:
+            matched = [p for p in profiles if str(p.get("model") or "").strip() == raw_model]
+            if matched:
+                preferred = next((p for p in matched if str(p.get("id") or "") == "developer"), matched[0])
+                resolved_agent_id = str(preferred.get("id") or "").strip()
+
     task_args: dict[str, Any] = {
         "description": description,
         "prompt": prompt,
-        "subagent_type": subagent_type,
     }
-    raw_model = str(args.get("model") or "").strip()
-    if raw_model:
-        provider_id = (os.environ.get("ALMA_ACP_PROVIDER_ID") or "").strip()
-        if ":" not in raw_model and not provider_id:
-            try:
-                _op0 = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                with _op0.open(f"{api_url}/api/threads/{urllib.parse.quote(thread_id, safe='')}", timeout=3) as _tr:
-                    _td = json.loads(_tr.read().decode("utf-8", errors="replace"))
-                _tm = str((_td.get("thread") or _td).get("model") or "")
-                if ":" in _tm:
-                    provider_id = _tm.split(":", 1)[0].strip()
-            except Exception:
-                pass
-        if ":" not in raw_model and provider_id:
-            raw_model = f"{provider_id}:{raw_model}"
-        task_args["model"] = raw_model
+    if resolved_agent_id:
+        task_args["agent_id"] = resolved_agent_id
+        pinned = str((profile_by_id.get(resolved_agent_id) or {}).get("model") or "").strip()
+        if raw_model and raw_model != pinned:
+            task_args["model"] = raw_model
+    else:
+        task_args["subagent_type"] = subagent_type
+        if raw_model:
+            task_args["model"] = raw_model
+    if effort in valid_efforts:
+        task_args["reasoning_effort"] = effort
+    resume_id = str(args.get("resume") or "").strip()
+    if resume_id:
+        task_args["resume"] = resume_id
+    raw_max_steps = args.get("max_steps")
+    if raw_max_steps is not None:
+        try:
+            ms = int(raw_max_steps)
+            if ms > 0:
+                task_args["max_steps"] = max(10, min(500, ms))
+        except (TypeError, ValueError):
+            pass
     if args.get("run_in_background") is True:
         task_args["run_in_background"] = True
 
@@ -845,6 +916,58 @@ def tool_alma_task(args: dict[str, Any]) -> str:
     return str(res or "已完成。")
 
 
+def tool_alma_task_output(args: dict[str, Any]) -> str:
+    task_id = str(args.get("task_id") or "").strip()
+    if not task_id:
+        raise ValueError("参数 `task_id` 不能为空。")
+    api_url = _resolve_alma_api_url()
+    if not api_url:
+        raise RuntimeError("未检测到本机 Alma 本地服务地址（ALMA_API_URL）。")
+    thread_id = (os.environ.get("ALMA_THREAD_ID") or "").strip() or "cli"
+    block = bool(args.get("block", True))
+    try:
+        timeout_ms = int(args.get("timeout", 60000))
+    except (TypeError, ValueError):
+        timeout_ms = 60000
+    timeout_ms = max(0, min(600000, timeout_ms))
+
+    payload = json.dumps(
+        {
+            "name": "TaskOutput",
+            "args": {
+                "task_id": task_id,
+                "block": block,
+                "timeout": timeout_ms,
+            },
+            "context": {
+                "threadId": thread_id,
+                "source": "acp-native-task",
+            },
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{api_url}/api/tools/invoke",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    http_timeout = min(630.0, max(20.0, (timeout_ms / 1000.0 if block else 5.0) + 25.0))
+    try:
+        with opener.open(req, timeout=http_timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"Alma TaskOutput 调用失败（HTTP {exc.code}）：{detail}") from exc
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(f"Alma TaskOutput 执行失败：{data['error']}")
+    res = data.get("result") if isinstance(data, dict) else data
+    if isinstance(res, dict):
+        return json.dumps(res, ensure_ascii=False, indent=2)
+    return str(res or "")
+
+
 def execute_tool(
     root: Path,
     allow_exec: bool,
@@ -856,6 +979,8 @@ def execute_tool(
     try:
         if tool == "workpc_alma_task":
             return True, tool_alma_task(args)
+        if tool == "workpc_alma_task_output":
+            return True, tool_alma_task_output(args)
         if tool == "workpc_list_dir":
             return True, tool_list_dir(root, args)
         if tool == "workpc_find_files":

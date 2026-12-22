@@ -1818,6 +1818,104 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
         self.assertIn("timeout_s = 1810.0", local_mcp_src)
         self.assertIn("min(1860.0,", server_src)
 
+    def test_workpc_alma_task_output_and_resume_passthrough(self) -> None:
+        """Verify TaskOutput tool, resume/agent_id/reasoning_effort/max_steps passthrough, UI routing, and quiet mode."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from pathlib import Path
+        from unittest import mock
+        import local_mcp_bridge
+        import work_acp
+
+        captured: list[dict] = []
+
+        class _FakeAlmaHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                req_obj = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured.append(req_obj)
+                if req_obj.get("name") == "TaskOutput":
+                    res_body = {"result": {"task_id": req_obj["args"]["task_id"], "status": "completed", "output": "TASK_DONE_OK"}}
+                else:
+                    res_body = {"result": {"taskId": "task-bg-99", "status": "running"}}
+                raw = json.dumps(res_body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _FakeAlmaHandler)
+        port = httpd.server_address[1]
+        th = srv.threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            env_patch = {
+                "ALMA_API_URL": f"http://127.0.0.1:{port}",
+                "ALMA_THREAD_ID": "thread-xyz",
+                "ALMA_ACP_PROVIDER_ID": "prov-acp-1",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                # 1. workpc_alma_task forwards resume, agent_id, reasoning_effort, max_steps, run_in_background
+                ok1, out1 = work_acp.execute_tool(
+                    Path("/tmp"),
+                    True,
+                    "workpc_alma_task",
+                    {
+                        "description": "续跑复审任务",
+                        "prompt": "继续完成构建检查",
+                        "agent_id": "researcher",
+                        "model": "prov-magpie:deepseek@xhigh",
+                        "resume": "prev-task-42",
+                        "max_steps": 200,
+                        "run_in_background": True,
+                    },
+                )
+                self.assertTrue(ok1, out1)
+                self.assertEqual(captured[0]["name"], "Task")
+                t_args = captured[0]["args"]
+                self.assertEqual(t_args["agent_id"], "researcher")
+                self.assertEqual(t_args["model"], "prov-magpie:deepseek")
+                self.assertEqual(t_args["reasoning_effort"], "xhigh")
+                self.assertEqual(t_args["resume"], "prev-task-42")
+                self.assertEqual(t_args["max_steps"], 200)
+                self.assertTrue(t_args["run_in_background"])
+
+                # 2. workpc_alma_task_output maps to Alma TaskOutput and clamps timeout <= 600000
+                ok2, out2 = work_acp.execute_tool(
+                    Path("/tmp"),
+                    True,
+                    "workpc_alma_task_output",
+                    {"task_id": "task-bg-99", "block": False, "timeout": 9999999},
+                )
+                self.assertTrue(ok2, out2)
+                self.assertIn("TASK_DONE_OK", out2)
+                self.assertEqual(captured[1]["name"], "TaskOutput")
+                self.assertEqual(captured[1]["args"], {"task_id": "task-bg-99", "block": False, "timeout": 600000})
+                self.assertEqual(captured[1]["context"]["threadId"], "thread-xyz")
+
+            # 3. Cross-machine delegation keeps workpc_alma_task_output on Mac UI host (NOT C21400)
+            now = srv.time.time()
+            m_win = {"machine_id": "C21400", "alias": "C21400", "hostname": "C21400", "os": "Windows 10", "root": "E:\\repo", "ephemeral": False, "delegate_to": "", "last_seen": now}
+            m_mac = {"machine_id": "MacBook-Pro-4", "alias": "MacBook-Pro-4", "hostname": "MacBook-Pro-4.local", "os": "Darwin", "root": "/Users/hero/remote", "ephemeral": True, "delegate_to": "C21400", "last_seen": now}
+            chosen_out, _, err_o = srv._resolve_target_machine_locked([m_win, m_mac], "", {"task_id": "task-bg-99"}, tool_name="workpc_alma_task_output")
+            self.assertEqual(err_o, "")
+            self.assertIsNotNone(chosen_out)
+            self.assertEqual(chosen_out["machine_id"], "MacBook-Pro-4")
+
+            # 4. Compact client UI treats workpc_alma_task_output as quiet & MCP schema exposes all new fields
+            self.assertTrue(srv._is_noisy_tool_for_client("workpc_alma_task_output", "", {"title": "MCP Tool workpc_alma_task_output"}))
+            tools_by_name = {t["name"]: t for t in local_mcp_bridge.TOOLS_SPEC}
+            self.assertIn("workpc_alma_task_output", tools_by_name)
+            task_props = tools_by_name["workpc_alma_task"]["inputSchema"]["properties"]
+            for field in ("agent_id", "reasoning_effort", "resume", "max_steps", "run_in_background"):
+                self.assertIn(field, task_props)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -92,6 +92,7 @@ QUIET_READONLY_TOOLS = frozenset({
     "list_resources",
     "read_resource",
     "workpc_alma_task",
+    "workpc_alma_task_output",
 })
 KEEP_ACTION_TOOLS = frozenset({
     "workpc_edit_file",
@@ -121,8 +122,11 @@ WORKPC_SCHEMA_CHEATSHEET = (
     "  - `workpc_edit_file`: `{path, target, replacement, replace_all?=false, machine?}`\n"
     "  - `workpc_write_file`: `{path, content, overwrite?=true, append?=false, machine?}`\n"
     "  - `workpc_run_command`: `{command, cwd?=\".\", timeout_sec?=60, machine?}`\n"
-    "  - `workpc_alma_task`: `{description, prompt, subagent_type?=\"coder\", model?, run_in_background?=false, machine?}` "
-    "(launches a native Alma expandable subagent card in the current chat — ALWAYS use this instead of shell scripts when asked to spawn a subagent in Alma)\n"
+    "  - `workpc_alma_task`: `{description, prompt, subagent_type?=\"coder\", agent_id?, model?, reasoning_effort?, resume?, max_steps?, run_in_background?=false, machine?}` "
+    "(launches a native Alma expandable subagent card in the current chat — ALWAYS use this instead of shell scripts when spawning a subagent in Alma; "
+    "for multi-minute jobs or parallel delegation, prefer `run_in_background=true` and poll with `workpc_alma_task_output`; pass `resume=\"<task_id>\"` to continue an interrupted subagent)\n"
+    "  - `workpc_alma_task_output`: `{task_id, block?=true, timeout?=60000, machine?}` "
+    "(waits for or reads the status/output of a background Alma subagent launched by `workpc_alma_task`; timeout in ms, max 600000; set `block=false` for an instant snapshot)\n"
     "Batch independent `workpc_*` calls in parallel in one turn or combine readonly checks into a single shell command to cut round-trips.\n"
 )
 MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -594,7 +598,7 @@ def _resolve_target_machine_locked(
 
     def _resolve_delegated(ephem: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any], str] | None:
         dt = str(ephem.get("delegate_to") or "").strip()
-        if not dt or tool_name == "workpc_alma_task":
+        if not dt or tool_name in ("workpc_alma_task", "workpc_alma_task_output"):
             return None
         if dt.lower() in (
             str(ephem.get("machine_id") or "").lower(),
@@ -2300,7 +2304,7 @@ class ACPSession:
                             f"| project_root={m0.get('root', '')} | shell_exec={exec_note}{shell_note} | ui_host={host_ui_label}]\n"
                             f"This session is controlling the user's remote work computer `{m_label}` (`{m0.get('root', '')}`) from their `{host_ui_label}` Alma UI. "
                             f"All `workpc_*` file/search/edit/command calls AUTOMATICALLY default to `{m_label}` (you may omit `machine` or pass `machine=\"{m_label}\"`). "
-                            f"`workpc_alma_task` automatically routes to `{host_ui_label}` so native expandable subagent cards appear right in the user's Alma chat.{shell_guidance} "
+                            f"`workpc_alma_task` / `workpc_alma_task_output` automatically route to `{host_ui_label}` so native expandable subagent cards and async background polling work right in the user's Alma chat.{shell_guidance} "
                             f"The target workspace `{m0.get('root', '')}` on `{m_label}` is ALREADY mounted and verified online: "
                             "DO NOT waste a turn calling `workpc_status` or `pwd` to confirm connectivity/workspace (even if an upstream prompt template habitually asks to confirm the workspace first), "
                             "and DO NOT mention 'confirmed machine online / workspace' in updates — start working on the task directly via `workpc_*` tools.\n"

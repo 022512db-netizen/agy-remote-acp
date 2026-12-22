@@ -142,18 +142,37 @@ TOOLS_SPEC = [
     },
     {
         "name": "workpc_alma_task",
-        "description": "Launch a native Alma Task subagent directly inside the current Alma chat thread (renders as an authentic expandable Alma Task subagent card with live thinking and tool progress). Use whenever the user asks to spawn a subagent in Alma.",
+        "description": "Launch a native Alma Task subagent directly inside the current Alma chat thread (renders as an authentic expandable Alma Task subagent card with live thinking and tool progress). For long-running or parallel subagents, pass run_in_background=true and poll with workpc_alma_task_output; pass resume='<task_id>' to continue an interrupted subagent.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "machine": MACHINE_PROP,
                 "description": {"type": "string", "description": "Short 3-8 word title shown on the Alma subagent card."},
                 "prompt": {"type": "string", "description": "Complete task instructions for the subagent."},
-                "subagent_type": {"type": "string", "default": "coder", "description": "Alma subagent type (e.g. 'coder', 'developer', 'explore', 'general-purpose')."},
-                "model": {"type": "string", "description": "Optional model ID (e.g. 'gemini-helium', 'gemini-helium-xhigh', or full 'providerId:modelId'; omit to inherit current chat model)."},
-                "run_in_background": {"type": "boolean", "default": False, "description": "Set true to launch asynchronously without waiting for completion."},
+                "subagent_type": {"type": "string", "default": "coder", "description": "Alma subagent type (e.g. 'coder', 'general-purpose', 'Explore', 'Plan', 'alma-operator')."},
+                "agent_id": {"type": "string", "description": "Optional Alma managed specialist profile ID (e.g. 'developer', 'researcher', 'designer', 'planner', 'evaluator', 'operator')."},
+                "model": {"type": "string", "description": "Optional model ID (e.g. 'gemini-helium', 'providerId:modelId', or 'model@xhigh'; omit to inherit current chat model)."},
+                "reasoning_effort": {"type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"], "description": "Optional reasoning effort level for the subagent."},
+                "resume": {"type": "string", "description": "Optional previous subagent task ID to resume from its saved transcript."},
+                "max_steps": {"type": "integer", "minimum": 10, "maximum": 500, "description": "Optional step budget for large multi-file jobs (10-500)."},
+                "run_in_background": {"type": "boolean", "default": False, "description": "Set true to launch asynchronously and return a taskId immediately; then use workpc_alma_task_output to wait for or inspect its output."},
             },
             "required": ["description", "prompt"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "workpc_alma_task_output",
+        "description": "Wait for or inspect the status and output of an Alma Task subagent launched via workpc_alma_task (maps directly to Alma's native TaskOutput tool).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "machine": MACHINE_PROP,
+                "task_id": {"type": "string", "description": "The task ID returned by workpc_alma_task."},
+                "block": {"type": "boolean", "default": True, "description": "True to wait up to timeout ms for completion; false to return current status/output immediately."},
+                "timeout": {"type": "integer", "default": 60000, "minimum": 0, "maximum": 600000, "description": "Max wait time in milliseconds when block=true (default 60000, max 600000)."},
+            },
+            "required": ["task_id"],
             "additionalProperties": False,
         },
     },
@@ -212,6 +231,13 @@ def call_local_bridge(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
     timeout_s = 120.0
     if tool == "workpc_alma_task":
         timeout_s = 1810.0
+    elif tool == "workpc_alma_task_output":
+        try:
+            is_block = bool(args.get("block", True))
+            wait_ms = float(args.get("timeout", 60000)) if is_block else 5000.0
+            timeout_s = min(630.0, max(20.0, wait_ms / 1000.0 + 30.0))
+        except (TypeError, ValueError):
+            timeout_s = 90.0
     elif tool == "workpc_run_command":
         try:
             timeout_s = min(310.0, max(15.0, float(args.get("timeout_sec", 60)) + 15.0))
