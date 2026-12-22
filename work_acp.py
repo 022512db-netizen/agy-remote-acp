@@ -1267,6 +1267,26 @@ def ensure_keepalive_daemon(
     return state_path
 
 
+def _detect_remote_target_machine(root: Path | None, explicit_target: str = "") -> str:
+    val = (explicit_target or "").strip()
+    if val:
+        return val[:64]
+    if root is None:
+        return ""
+    cur = root
+    for _ in range(3):
+        cfg = cur / ".agy-remote-target.json"
+        if cfg.is_file():
+            data = _read_json_safe(cfg) or {}
+            cand = str(data.get("target_machine") or data.get("machine") or "").strip()
+            if cand:
+                return cand[:64]
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return ""
+
+
 class EmbeddedBridge:
     """Automatic local tool bridge embedded directly inside work_acp.py (supports both scoped per-session
     and persistent auto-reconnecting keep-alive daemon modes)."""
@@ -1286,6 +1306,7 @@ class EmbeddedBridge:
         fixed_bridge_id: str | None = None,
         keepalive_daemon: bool = True,
         state_file: Path | None = None,
+        target_machine: str = "",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token.strip()
@@ -1296,6 +1317,8 @@ class EmbeddedBridge:
         self.ephemeral = bool(ephemeral)
         self.keepalive_daemon = bool(keepalive_daemon) and self.ephemeral
         self.state_file = state_file
+        self._explicit_target = (target_machine or "").strip()
+        self._delegate_to: str = _detect_remote_target_machine(self.fixed_root, self._explicit_target)
         self.bridge_id = (fixed_bridge_id or "").strip() or uuid.uuid4().hex[:12]
         self.hostname = socket.gethostname()
         clean_host = self.hostname[:-6] if self.hostname.lower().endswith(".local") else self.hostname
@@ -1355,6 +1378,10 @@ class EmbeddedBridge:
             params["batch"] = "1"
         if acp_id:
             params["acp_id"] = acp_id
+        with self._lock:
+            dt = self._delegate_to
+        if dt and self.ephemeral:
+            params["delegate_to"] = dt
         return f"{self.base_url}/api/bridge/poll?{urllib.parse.urlencode(params)}"
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -1554,6 +1581,7 @@ class EmbeddedBridge:
         picked = self._pick_root(cwd, current_root)
         if picked is None:
             return
+        detected_delegate = _detect_remote_target_machine(picked, self._explicit_target) if self.ephemeral else ""
         need_register = False
         need_start_thread = False
         with self._lock:
@@ -1565,14 +1593,18 @@ class EmbeddedBridge:
             if self._root != picked:
                 self._root = picked
                 need_register = True
+            if detected_delegate != self._delegate_to:
+                self._delegate_to = detected_delegate
+                need_register = True
             if not self._started:
                 self._started = True
                 need_register = True
                 need_start_thread = True
             cur_acp = self._acp_id
             cur_root = self._root
+            cur_delegate = self._delegate_to
 
-        if cur_root is not None:
+        if cur_root is not None and not cur_delegate:
             self._sync_keepalive_daemon_async(cur_root)
 
         if need_register and cur_root is not None:
@@ -2612,6 +2644,11 @@ def main() -> int:
         help="Shell for built-in bridge commands (default: auto -> Git Bash on Windows, bash on macOS/Linux)",
     )
     parser.add_argument(
+        "--target-machine",
+        default=(os.environ.get("AGY_TARGET_MACHINE") or ""),
+        help="Optional default remote machine name to control from this local UI (or set .agy-remote-target.json)",
+    )
+    parser.add_argument(
         "--no-keepalive",
         action="store_true",
         default=_env_truthy("AGY_BRIDGE_NO_KEEPALIVE"),
@@ -2682,6 +2719,7 @@ def main() -> int:
         shell_opt=args.shell,
         http_pool=http_pool,
         keepalive_daemon=not args.no_keepalive,
+        target_machine=args.target_machine,
     )
 
     def _on_sig(_signum: int, _frame: Any) -> None:

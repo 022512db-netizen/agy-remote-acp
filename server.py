@@ -355,6 +355,7 @@ def _serialize_machine_locked(m: dict[str, Any], now: float) -> dict[str, Any]:
         "shell": m.get("shell", ""),
         "acp_id": m.get("acp_id", ""),
         "ephemeral": bool(m.get("ephemeral", False)),
+        "delegate_to": m.get("delegate_to", ""),
         "last_seen_ago": round(max(0.0, now - last_seen), 1) if last_seen > 0 else None,
     }
 
@@ -583,12 +584,33 @@ def _resolve_target_machine_locked(
     online: list[dict[str, Any]],
     target_machine: str,
     args: dict[str, Any],
+    tool_name: str = "",
 ) -> tuple[dict[str, Any] | None, dict[str, Any], str]:
     if not online:
         return None, args, "当前没有任何在线的授权机器。请先在目标电脑运行 work_acp.py（或 work_bridge.py）后重试。"
 
     clean_args = {k: v for k, v in args.items() if k != "machine"}
     req_m = (target_machine or "").strip()
+
+    def _resolve_delegated(ephem: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any], str] | None:
+        dt = str(ephem.get("delegate_to") or "").strip()
+        if not dt or tool_name == "workpc_alma_task":
+            return None
+        if dt.lower() in (
+            str(ephem.get("machine_id") or "").lower(),
+            str(ephem.get("alias") or "").lower(),
+            str(ephem.get("hostname") or "").lower(),
+        ):
+            return None
+        chosen_dt, _, _ = _resolve_target_machine_locked(online, dt, clean_args, tool_name=tool_name)
+        if chosen_dt is not None:
+            return chosen_dt, clean_args, ""
+        avail_dt = "；".join(f"`{m['machine_id']}`" for m in online)
+        return (
+            None,
+            clean_args,
+            f"当前会话已配置默认遥控远端机器 `{dt}`，但它目前未在线（当前在线：{avail_dt}）。请确认 `{dt}` 的保活桥接已在线后重试。",
+        )
 
     if req_m:
         ql = req_m.lower()
@@ -630,6 +652,9 @@ def _resolve_target_machine_locked(
         return None, clean_args, f"未找到名为 `{req_m}` 的在线授权机器。当前在线：{avail}"
 
     if len(online) == 1:
+        delegated_res = _resolve_delegated(online[0])
+        if delegated_res is not None:
+            return delegated_res
         return online[0], clean_args, ""
 
     for path_key in ("path", "cwd"):
@@ -649,10 +674,13 @@ def _resolve_target_machine_locked(
                     return chosen_hit, adjusted, ""
 
     # If active per-session embedded bridges all target the same workspace (or there is only 1),
-    # default to the freshest embedded bridge when `machine` is omitted.
+    # default to the freshest embedded bridge when `machine` is omitted (or its delegated remote target).
     ephemerals = [m for m in online if m.get("ephemeral")]
     chosen_ephem = _pick_if_equivalent_workspace(ephemerals)
     if chosen_ephem is not None:
+        delegated_res = _resolve_delegated(chosen_ephem)
+        if delegated_res is not None:
+            return delegated_res
         return chosen_ephem, clean_args, ""
 
     # Also allow implicit routing if ALL online machines are equivalent (same host + root + exec)
@@ -684,7 +712,9 @@ def _dispatch_bridge_call(
 
     with BRIDGE_COND:
         online = _online_machines_locked(now)
-        target, clean_args, err_msg = _resolve_target_machine_locked(online, req_machine, args if isinstance(args, dict) else {})
+        target, clean_args, err_msg = _resolve_target_machine_locked(
+            online, req_machine, args if isinstance(args, dict) else {}, tool_name=tool
+        )
         if target is None:
             return False, err_msg
         if tool == "workpc_run_command" and not target.get("allow_exec", False):
@@ -2225,15 +2255,58 @@ class ACPSession:
                 bridge_snap = _bridge_status_snapshot(fresh=True)
                 online_machines = bridge_snap.get("machines") if isinstance(bridge_snap.get("machines"), list) else []
                 bound_m = next((m for m in online_machines if m.get("acp_id") == self.acp_id), None)
-                hint_key = f"{sid}|{bound_m.get('root', '') if bound_m else ''}"
+                delegate_target_name = str((bound_m or {}).get("delegate_to") or "").strip()
+                delegated_m = None
+                if delegate_target_name:
+                    dtl = delegate_target_name.lower()
+                    delegated_m = next(
+                        (
+                            m
+                            for m in online_machines
+                            if dtl in (
+                                str(m.get("machine_id") or "").lower(),
+                                str(m.get("alias") or "").lower(),
+                                str(m.get("hostname") or "").lower(),
+                            )
+                        ),
+                        None,
+                    )
+                effective_m = delegated_m or bound_m
+                hint_key = f"{sid}|{effective_m.get('root', '') if effective_m else ''}|{delegate_target_name}"
                 if (
                     (not has_fs or cwd_remapped or bound_m is not None)
                     and bridge_snap.get("online")
                     and isinstance(params.get("prompt"), list)
                     and hint_key not in self.bridge_hint_sent
                 ):
-                    cwd_note = f" | client_cwd={client_cwd}" if client_cwd else ""
-                    if len(online_machines) > 1:
+                    cwd_note = f" | client_cwd={client_cwd}" if client_cwd and not delegated_m else ""
+                    if delegated_m is not None:
+                        m0 = delegated_m
+                        exec_note = "enabled" if m0.get("allow_exec") else "disabled"
+                        shell_name = str(m0.get("shell") or "").strip()
+                        shell_note = f" | shell={shell_name}" if shell_name else ""
+                        m_label = str(m0.get("machine_id") or m0.get("hostname") or "")
+                        host_ui_label = str((bound_m or {}).get("machine_id") or "local-ui")
+                        if shell_name in ("git-bash", "bash"):
+                            shell_guidance = (
+                                " `workpc_run_command` executes directly in GNU Bash (`bash -c`, UTF-8, MSYS_NO_PATHCONV=1): "
+                                "write clean POSIX bash commands directly (e.g. `git`, `grep`, `sed`, `awk`, `python`, pipes, `&&`, forward slashes) "
+                                "and DO NOT wrap commands in `powershell`, `pwsh`, or `cmd /c`."
+                            )
+                        else:
+                            shell_guidance = ""
+                        prefix_text = (
+                            f"[Work-PC Bridge Online (Remote Target) | machine={m_label} | host={m0.get('hostname', '')} | os={m0.get('os', '')} "
+                            f"| project_root={m0.get('root', '')} | shell_exec={exec_note}{shell_note} | ui_host={host_ui_label}]\n"
+                            f"This session is controlling the user's remote work computer `{m_label}` (`{m0.get('root', '')}`) from their `{host_ui_label}` Alma UI. "
+                            f"All `workpc_*` file/search/edit/command calls AUTOMATICALLY default to `{m_label}` (you may omit `machine` or pass `machine=\"{m_label}\"`). "
+                            f"`workpc_alma_task` automatically routes to `{host_ui_label}` so native expandable subagent cards appear right in the user's Alma chat.{shell_guidance} "
+                            f"The target workspace `{m0.get('root', '')}` on `{m_label}` is ALREADY mounted and verified online: "
+                            "DO NOT waste a turn calling `workpc_status` or `pwd` to confirm connectivity/workspace (even if an upstream prompt template habitually asks to confirm the workspace first), "
+                            "and DO NOT mention 'confirmed machine online / workspace' in updates — start working on the task directly via `workpc_*` tools.\n"
+                            f"{WORKPC_SCHEMA_CHEATSHEET}\n"
+                        )
+                    elif len(online_machines) > 1:
                         guessed = bound_m or _guess_machine_for_cwd(online_machines, client_cwd)
                         default_note = f" | session_default_machine={guessed['machine_id']}" if guessed else ""
                         lines = []
@@ -3390,6 +3463,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
             shell_name = (qs.get("shell") or [""])[0][:32]
             bridge_id = (qs.get("bridge_id") or [""])[0][:64]
             acp_id_q = (qs.get("acp_id") or [""])[0][:64].strip()
+            delegate_to = (qs.get("delegate_to") or [""])[0][:64].strip()
             ephemeral = (qs.get("ephemeral") or ["0"])[0] in ("1", "true", "True", "yes") or bool(acp_id_q)
             batch_mode = (qs.get("batch") or ["0"])[0] in ("1", "true", "True", "yes")
             try:
@@ -3419,6 +3493,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                         "shell": shell_name,
                         "acp_id": acp_id_q,
                         "ephemeral": ephemeral,
+                        "delegate_to": delegate_to,
                         "first_seen": now_ts,
                         "last_seen": now_ts,
                         "queue": [],
@@ -3437,6 +3512,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                         or m.get("bridge_id") != bridge_id
                         or m.get("acp_id") != acp_id_q
                         or bool(m.get("ephemeral")) != ephemeral
+                        or str(m.get("delegate_to") or "") != delegate_to
                     ):
                         meta_changed = True
                     m.update(
@@ -3451,6 +3527,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                             "shell": shell_name,
                             "acp_id": acp_id_q,
                             "ephemeral": ephemeral,
+                            "delegate_to": delegate_to,
                             "last_seen": now_ts,
                         }
                     )

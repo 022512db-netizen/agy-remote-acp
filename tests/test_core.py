@@ -1660,6 +1660,72 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
                     alive = False
                 self.assertFalse(alive, f"descendant pid {child_pid} leaked after timeout!")
 
+    def test_cross_machine_delegate_routing_and_alma_task_locality(self) -> None:
+        from pathlib import Path
+        import time
+
+        spec = importlib.util.spec_from_file_location("agy_work_acp_delegate", ROOT / "work_acp.py")
+        assert spec and spec.loader
+        wa = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wa)
+
+        # 1. Client detects .agy-remote-target.json automatically
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / ".agy-remote-target.json").write_text(
+                json.dumps({"target_machine": "C21400"}), encoding="utf-8"
+            )
+            self.assertEqual(wa._detect_remote_target_machine(root), "C21400")
+            sub = root / "nested"
+            sub.mkdir()
+            self.assertEqual(wa._detect_remote_target_machine(sub), "C21400")
+
+        # 2. Server routes normal workpc_* calls to delegated target C21400, keeps workpc_alma_task on Mac UI host,
+        #    and fails safely instead of writing to Mac shell folder if C21400 is offline
+        now = time.time()
+        m_win = {
+            "key": "c21400",
+            "machine_id": "C21400",
+            "alias": "C21400",
+            "hostname": "C21400",
+            "os": "Windows 10",
+            "root": r"E:\worksepce\prototracknew-dev",
+            "allow_exec": True,
+            "shell": "git-bash",
+            "ephemeral": False,
+            "delegate_to": "",
+            "last_seen": now,
+        }
+        m_mac = {
+            "key": "acp:111122223333",
+            "machine_id": "MacBook-Pro-4",
+            "alias": "MacBook-Pro-4",
+            "hostname": "MacBook-Pro-4.local",
+            "os": "Darwin 27.2.0",
+            "root": "/Users/dev/WinRemote",
+            "allow_exec": True,
+            "shell": "bash",
+            "ephemeral": True,
+            "delegate_to": "C21400",
+            "last_seen": now,
+        }
+
+        chosen_read, _, err_r = srv._resolve_target_machine_locked([m_win, m_mac], "", {"path": "AGENTS.md"}, tool_name="workpc_read_file")
+        self.assertEqual(err_r, "")
+        self.assertIsNotNone(chosen_read)
+        self.assertEqual(chosen_read["machine_id"], "C21400")
+
+        chosen_task, _, err_t = srv._resolve_target_machine_locked([m_win, m_mac], "", {"description": "sub"}, tool_name="workpc_alma_task")
+        self.assertEqual(err_t, "")
+        self.assertIsNotNone(chosen_task)
+        self.assertEqual(chosen_task["machine_id"], "MacBook-Pro-4")
+
+        # Offline guard: if C21400 goes offline, MUST NOT fall back to Mac shell dir for file edits
+        chosen_off, _, err_off = srv._resolve_target_machine_locked([m_mac], "", {"path": "AGENTS.md"}, tool_name="workpc_edit_file")
+        self.assertIsNone(chosen_off)
+        self.assertIn("C21400", err_off)
+        self.assertIn("未在线", err_off)
+
 
 if __name__ == "__main__":
     unittest.main()
