@@ -3940,9 +3940,10 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True})
             return
         if path == "/api/bridge/call":
-            # Strictly loopback-only endpoint for the local agy MCP bridge process
-            if self.client_address[0] != "127.0.0.1" or self.headers.get("X-Forwarded-For"):
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "loopback_only"}, close=True)
+            # Allow trusted loopback calls (local_mcp_bridge.py) OR strong Bearer-authenticated HTTPS clients
+            is_loopback = self.client_address[0] == "127.0.0.1" and not self.headers.get("X-Forwarded-For")
+            if not is_loopback and not self._is_authorized():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"}, close=True)
                 return
             raw, st, err_msg = self._read_request_body()
             if raw is None:

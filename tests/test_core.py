@@ -1726,6 +1726,41 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
         self.assertIn("C21400", err_off)
         self.assertIn("未在线", err_off)
 
+    def test_bridge_call_requires_bearer_token_for_forwarded_clients(self) -> None:
+        import http.client
+        import threading
+
+        old_tok = srv.TOKEN
+        srv.TOKEN = "tok-bridge-auth-guard-999999999999"
+        httpd = srv.ReusableThreadingHTTPServer(("127.0.0.1", 0), srv.RemoteACPHandler)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            body = json.dumps({"tool": "workpc_list_dir", "args": {"path": "."}}).encode("utf-8")
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            # 1. Forwarded request WITHOUT valid token -> MUST return 401
+            conn.request("POST", "/api/bridge/call", body=body, headers={"Content-Type": "application/json", "X-Forwarded-For": "1.2.3.4"})
+            r1 = conn.getresponse()
+            r1.read()
+            self.assertEqual(r1.status, 401)
+            # 2. Forwarded request WITH wrong token -> MUST return 401
+            conn.request("POST", "/api/bridge/call", body=body, headers={"Content-Type": "application/json", "X-Forwarded-For": "1.2.3.4", "Authorization": "Bearer wrong"})
+            r2 = conn.getresponse()
+            r2.read()
+            self.assertEqual(r2.status, 401)
+            # 3. Forwarded request WITH valid Bearer token -> allowed (200)
+            conn.request("POST", "/api/bridge/call", body=body, headers={"Content-Type": "application/json", "X-Forwarded-For": "1.2.3.4", "Authorization": f"Bearer {srv.TOKEN}"})
+            r3 = conn.getresponse()
+            data3 = json.loads(r3.read().decode("utf-8"))
+            self.assertEqual(r3.status, 200)
+            self.assertIn("ok", data3)
+            conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            srv.TOKEN = old_tok
+
 
 if __name__ == "__main__":
     unittest.main()
