@@ -1329,8 +1329,68 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
             self.assertEqual(captured[0]["name"], "Task")
             self.assertEqual(captured[0]["context"]["threadId"], "thread-abc")
             self.assertEqual(captured[0]["args"]["model"], "prov-acp-1:gemini-helium")
-            # Outer wrapper must be quiet in server.py so Alma only displays the authentic native Task card
-            self.assertTrue(srv._is_noisy_tool_for_client("workpc_alma_task", "", {"title": "MCP Tool workpc_alma_task"}))
+            # Native inline Task rendering: workpc_alma_task is transformed into title="Task" (not suppressed)
+            self.assertFalse(srv._is_noisy_tool_for_client("workpc_alma_task", "", {"title": "MCP Tool workpc_alma_task"}))
+            # Verify ACP tool_call -> native Task rewrite, toolCallId pairing, and rawOutput unwrapping
+            sess = srv.ACPSession.__new__(srv.ACPSession)
+            sess.cond = srv.threading.Condition(srv.threading.RLock())
+            sess.thought_burst_chars = {}
+            sess.thought_burst_capped = set()
+            sess.thought_has_emitted = set()
+            sess.thought_needs_sep = set()
+            sess.suppressed_tool_ids = set()
+            sess.pretty_tool_titles = {}
+            sess.alma_task_tool_ids = set()
+            tc_ev = json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call_native_inline_1",
+                        "title": "MCP Tool workpc_alma_task",
+                        "rawInput": {
+                            "ServerName": "workpc",
+                            "ToolName": "workpc_alma_task",
+                            "Arguments": {"description": "并行改造前端", "prompt": "修改 App.vue", "run_in_background": True},
+                        },
+                    },
+                },
+            })
+            out_ev = json.loads(sess._filter_outgoing_rpc(tc_ev))
+            self.assertEqual(out_ev["params"]["update"]["title"], "Task")
+            self.assertEqual(out_ev["params"]["update"]["rawInput"]["description"], "并行改造前端")
+            # Paired _pop_pending_alma_task_call returns the exact ACP toolCallId
+            self.assertEqual(srv._pop_pending_alma_task_call("并行改造前端", wait_sec=0.05), "call_native_inline_1")
+            # tool_call_update keeps title="Task" and unwraps JSON string rawOutput
+            upd_ev = json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call_native_inline_1",
+                        "status": "completed",
+                        "title": "MCP Tool workpc_alma_task",
+                        "rawOutput": {"content": [{"type": "text", "text": json.dumps({"taskId": "bg-1", "status": "running"})}]},
+                    },
+                },
+            })
+            out_upd = json.loads(sess._filter_outgoing_rpc(upd_ev))
+            self.assertEqual(out_upd["params"]["update"]["title"], "Task")
+            self.assertEqual(out_upd["params"]["update"]["rawOutput"], {"taskId": "bg-1", "status": "running"})
+            # Client passes _acp_tool_call_id into Alma /api/tools/invoke context.toolCallId
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                ok_id, _ = wa.execute_tool(
+                    wa.Path("/tmp"),
+                    True,
+                    "workpc_alma_task",
+                    {"description": "并行改造前端", "prompt": "修改 App.vue", "_acp_tool_call_id": "call_native_inline_1"},
+                )
+            self.assertTrue(ok_id)
+            self.assertEqual(captured[1]["context"]["toolCallId"], "call_native_inline_1")
         finally:
             httpd.shutdown()
             httpd.server_close()

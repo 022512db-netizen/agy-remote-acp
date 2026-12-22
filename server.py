@@ -91,13 +91,13 @@ QUIET_READONLY_TOOLS = frozenset({
     "batch_search",
     "list_resources",
     "read_resource",
-    "workpc_alma_task",
     "workpc_alma_task_output",
 })
 KEEP_ACTION_TOOLS = frozenset({
     "workpc_edit_file",
     "workpc_write_file",
     "workpc_run_command",
+    "workpc_alma_task",
     "edit_file",
     "write_file",
     "write_to_file",
@@ -703,6 +703,66 @@ def _resolve_target_machine_locked(
     )
 
 
+def _record_pending_alma_task_call(tc_id: str, description: str) -> None:
+    if not tc_id:
+        return
+    now = time.time()
+    desc = (description or "").strip()
+    with BRIDGE_COND:
+        PENDING_ALMA_TASK_CALLS[:] = [x for x in PENDING_ALMA_TASK_CALLS if now - x["ts"] < 30.0]
+        PENDING_ALMA_TASK_CALLS.append({"tc_id": tc_id, "description": desc, "ts": now})
+        BRIDGE_COND.notify_all()
+
+
+def _pop_pending_alma_task_call(description: str, wait_sec: float = 0.35) -> str:
+    desc = (description or "").strip()
+    deadline = time.monotonic() + max(0.0, wait_sec)
+    with BRIDGE_COND:
+        while True:
+            now = time.time()
+            PENDING_ALMA_TASK_CALLS[:] = [x for x in PENDING_ALMA_TASK_CALLS if now - x["ts"] < 30.0]
+            if desc:
+                for idx, item in enumerate(PENDING_ALMA_TASK_CALLS):
+                    if item["description"] == desc:
+                        return str(PENDING_ALMA_TASK_CALLS.pop(idx)["tc_id"])
+            elif PENDING_ALMA_TASK_CALLS:
+                return str(PENDING_ALMA_TASK_CALLS.pop(0)["tc_id"])
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                if PENDING_ALMA_TASK_CALLS:
+                    return str(PENDING_ALMA_TASK_CALLS.pop(0)["tc_id"])
+                return ""
+            BRIDGE_COND.wait(timeout=min(0.05, rem))
+
+
+def _unwrap_alma_task_raw_output(raw_out: Any) -> Any:
+    if isinstance(raw_out, dict):
+        content = raw_out.get("content")
+        if isinstance(content, list) and content:
+            first = content[0]
+            if isinstance(first, dict) and isinstance(first.get("text"), str):
+                raw_out = first["text"]
+        else:
+            return raw_out
+    elif isinstance(raw_out, list) and raw_out:
+        first = raw_out[0]
+        if isinstance(first, dict) and isinstance(first.get("text"), str):
+            raw_out = first["text"]
+    if isinstance(raw_out, str):
+        s = raw_out.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+    return raw_out
+
+
+PENDING_ALMA_TASK_CALLS: list[dict[str, Any]] = []
+
+
 def _dispatch_bridge_call(
     tool: str,
     args: dict[str, Any],
@@ -713,11 +773,16 @@ def _dispatch_bridge_call(
     call_id = uuid.uuid4().hex[:16]
     ev = threading.Event()
     req_machine = str(target_machine or (args.get("machine") if isinstance(args, dict) else "") or "").strip()
+    dispatch_args = dict(args) if isinstance(args, dict) else {}
+    if tool == "workpc_alma_task" and not dispatch_args.get("_acp_tool_call_id"):
+        matched_tc_id = _pop_pending_alma_task_call(str(dispatch_args.get("description") or ""))
+        if matched_tc_id:
+            dispatch_args["_acp_tool_call_id"] = matched_tc_id
 
     with BRIDGE_COND:
         online = _online_machines_locked(now)
         target, clean_args, err_msg = _resolve_target_machine_locked(
-            online, req_machine, args if isinstance(args, dict) else {}, tool_name=tool
+            online, req_machine, dispatch_args, tool_name=tool
         )
         if target is None:
             return False, err_msg
@@ -1709,6 +1774,7 @@ class ACPSession:
         self.thought_needs_sep: set[str] = set()
         self.suppressed_tool_ids: set[str] = set()
         self.pretty_tool_titles: dict[str, str] = {}
+        self.alma_task_tool_ids: set[str] = set()
 
         cmd = [AGY_BIN, "acp", "--stdio", "--sandbox"]
         if auto_approve:
@@ -1992,12 +2058,32 @@ class ACPSession:
             with self.cond:
                 self.thought_burst_chars[sid] = 0
                 self.thought_burst_capped.discard(sid)
+            tc_id = str(upd.get("toolCallId") or upd.get("id") or "")
+            tname_all, tparams_all, target_path_all = _inspect_acp_tool_update(upd)
+            if tname_all.strip().lower() == "workpc_alma_task":
+                with self.cond:
+                    self.thought_has_emitted.discard(sid)
+                    self.thought_needs_sep.discard(sid)
+                    if tc_id:
+                        self.__dict__.setdefault("alma_task_tool_ids", set()).add(tc_id)
+                        self.pretty_tool_titles[tc_id] = "Task"
+                if tc_id:
+                    _record_pending_alma_task_call(tc_id, str(tparams_all.get("description") or ""))
+                new_obj = dict(obj)
+                new_params = dict(params)
+                new_upd = dict(upd)
+                new_upd["title"] = "Task"
+                new_upd["rawInput"] = dict(tparams_all)
+                if "args" in new_upd:
+                    new_upd["args"] = dict(tparams_all)
+                new_params["update"] = new_upd
+                new_obj["params"] = new_params
+                return json.dumps(new_obj, ensure_ascii=False, separators=(",", ":"))
             if ACP_TOOL_MODE == "all":
                 with self.cond:
                     self.thought_has_emitted.discard(sid)
                     self.thought_needs_sep.discard(sid)
                 return raw_json
-            tc_id = str(upd.get("toolCallId") or upd.get("id") or "")
             if ACP_TOOL_MODE == "none":
                 with self.cond:
                     if tc_id:
@@ -2006,7 +2092,7 @@ class ACPSession:
                         self.thought_needs_sep.add(sid)
                 return None
             # compact mode: suppress internal .gemini files & noisy readonly lookups, prettify kept actions
-            tname, tparams, target_path = _inspect_acp_tool_update(upd)
+            tname, tparams, target_path = tname_all, tparams_all, target_path_all
             if _is_noisy_tool_for_client(tname, target_path, upd):
                 with self.cond:
                     if tc_id:
@@ -2032,11 +2118,27 @@ class ACPSession:
             return raw_json
 
         if utype == "tool_call_update":
-            if ACP_TOOL_MODE == "all":
-                return raw_json
             tc_id = str(upd.get("toolCallId") or upd.get("id") or "")
             st = str(upd.get("status") or "").lower()
             is_terminal = st in ("completed", "done", "failed", "error")
+            with self.cond:
+                alma_ids = getattr(self, "alma_task_tool_ids", None)
+                is_alma_task = bool(tc_id and alma_ids and tc_id in alma_ids)
+                if is_alma_task and is_terminal:
+                    alma_ids.discard(tc_id)
+                    self.pretty_tool_titles.pop(tc_id, None)
+            if is_alma_task:
+                new_obj = dict(obj)
+                new_params = dict(params)
+                new_upd = dict(upd)
+                new_upd["title"] = "Task"
+                if "rawOutput" in new_upd:
+                    new_upd["rawOutput"] = _unwrap_alma_task_raw_output(new_upd.get("rawOutput"))
+                new_params["update"] = new_upd
+                new_obj["params"] = new_params
+                return json.dumps(new_obj, ensure_ascii=False, separators=(",", ":"))
+            if ACP_TOOL_MODE == "all":
+                return raw_json
             if ACP_TOOL_MODE == "none":
                 if tc_id and is_terminal:
                     with self.cond:

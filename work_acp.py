@@ -884,14 +884,18 @@ def tool_alma_task(args: dict[str, Any]) -> str:
     if args.get("run_in_background") is True:
         task_args["run_in_background"] = True
 
+    acp_call_id = str(args.get("_acp_tool_call_id") or "").strip()
+    ctx_obj: dict[str, Any] = {
+        "threadId": thread_id,
+        "source": "acp-native-task",
+    }
+    if acp_call_id:
+        ctx_obj["toolCallId"] = acp_call_id
     payload = json.dumps(
         {
             "name": "Task",
             "args": task_args,
-            "context": {
-                "threadId": thread_id,
-                "source": "acp-native-task",
-            },
+            "context": ctx_obj,
         },
         ensure_ascii=False,
     ).encode("utf-8")
