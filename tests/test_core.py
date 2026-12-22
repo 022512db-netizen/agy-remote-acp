@@ -1577,6 +1577,89 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
                     srv.BRIDGE_MACHINES.clear()
                     srv.BRIDGE_MACHINES.update(old_machines)
 
+    def test_grep_skips_heavy_dirs_and_binary_and_coalescer_and_tree_kill(self) -> None:
+        from pathlib import Path
+        import signal
+        import sys
+        import time
+
+        spec = importlib.util.spec_from_file_location("agy_work_acp_perf", ROOT / "work_acp.py")
+        assert spec and spec.loader
+        wa = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wa)
+
+        # 1. grep & find_files skip heavy snapshot/runtime dirs & binaries, yet allow explicit subpath targeting
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "src").mkdir()
+            (root / ".alma-snapshots").mkdir()
+            (root / "script_modules").mkdir()
+            (root / "src" / "app.java").write_text("public class TargetNeedle {}\n", encoding="utf-8")
+            (root / "src" / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\nTargetNeedle")
+            (root / ".alma-snapshots" / "snap.txt").write_text("TargetNeedle snapshot\n", encoding="utf-8")
+            (root / "script_modules" / "dep.js").write_text("const TargetNeedle = 1;\n", encoding="utf-8")
+
+            ok_g, out_g = wa.execute_tool(root, True, "workpc_grep", {"pattern": "TargetNeedle"})
+            self.assertTrue(ok_g, out_g)
+            self.assertIn("src/app.java", out_g)
+            self.assertNotIn(".alma-snapshots", out_g)
+            self.assertNotIn("script_modules", out_g)
+            self.assertNotIn("icon.png", out_g)
+
+            # Explicit path into skipped dir still works when intentionally requested
+            ok_sub, out_sub = wa.execute_tool(root, True, "workpc_grep", {"path": "script_modules", "pattern": "TargetNeedle"})
+            self.assertTrue(ok_sub, out_sub)
+            self.assertIn("script_modules/dep.js", out_sub)
+
+        # 2. Stream chunk coalescer merges rapid bursts without dropping or reordering across boundaries
+        emitted: list[dict] = []
+        coalescer = wa._StreamChunkCoalescer(lambda s: emitted.append(json.loads(s)), interval_sec=0.06)
+        def mk_chunk(utype: str, text: str) -> str:
+            return json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "s1", "update": {"sessionUpdate": utype, "content": {"type": "text", "text": text}}},
+            })
+        coalescer.push(mk_chunk("agent_thought_chunk", "先看"))
+        coalescer.push(mk_chunk("agent_thought_chunk", "代码"))
+        coalescer.push(mk_chunk("agent_thought_chunk", "逻辑"))
+        # Boundary: tool_call must flush pending thought immediately BEFORE emitting tool_call
+        coalescer.push(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s1", "update": {"sessionUpdate": "tool_call", "title": "读文件"}},
+        }))
+        coalescer.push(mk_chunk("agent_message_chunk", "你好"))
+        coalescer.push(mk_chunk("agent_message_chunk", "世界"))
+        coalescer.close()
+
+        self.assertEqual(len(emitted), 3)
+        self.assertEqual(emitted[0]["params"]["update"]["sessionUpdate"], "agent_thought_chunk")
+        self.assertEqual(emitted[0]["params"]["update"]["content"]["text"], "先看代码逻辑")
+        self.assertEqual(emitted[1]["params"]["update"]["sessionUpdate"], "tool_call")
+        self.assertEqual(emitted[2]["params"]["update"]["sessionUpdate"], "agent_message_chunk")
+        self.assertEqual(emitted[2]["params"]["update"]["content"]["text"], "你好世界")
+
+        # 3. tool_run_command timeout kills descendant subprocesses (no orphan zombies left behind)
+        with tempfile.TemporaryDirectory() as td2:
+            root2 = Path(td2).resolve()
+            pid_file = root2 / "child.pid"
+            cmd = f'{sys.executable} -c "import os, time; open(\'{pid_file.as_posix()}\', \'w\').write(str(os.getpid())); time.sleep(30)"'
+            ok_cmd, out_cmd = wa.execute_tool(
+                root2, True, "workpc_run_command", {"command": cmd, "timeout_sec": 5}, shell_name="bash", shell_exe="/bin/bash"
+            )
+            self.assertFalse(ok_cmd)
+            self.assertIn("强行终止整棵子进程树", out_cmd)
+            if pid_file.exists():
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                time.sleep(0.2)
+                alive = True
+                try:
+                    os.kill(child_pid, 0)
+                except OSError:
+                    alive = False
+                self.assertFalse(alive, f"descendant pid {child_pid} leaked after timeout!")
+
 
 if __name__ == "__main__":
     unittest.main()

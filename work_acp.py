@@ -72,13 +72,40 @@ BRIDGE_SKIP_DIRS = {
     "build",
     "dist",
     ".next",
+    ".nuxt",
+    ".turbo",
     ".gradle",
     ".idea",
     ".cache",
+    ".alma-snapshots",
+    ".cosmic-runtime",
+    "script_modules",
+    "script_modules_cache",
+    "filestorage",
+    "logs",
+    "out",
+    "coverage",
+    "vendor",
+    "tmp",
+    ".tmp",
+    "__MACOSX",
 }
+BRIDGE_BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp", ".svgz",
+    ".pdf", ".zip", ".jar", ".war", ".ear", ".class", ".tar", ".gz", ".tgz", ".7z", ".rar",
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".dat", ".db", ".sqlite", ".sqlite3",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf",
+    ".mp3", ".mp4", ".wav", ".avi", ".mov", ".mkv",
+    ".pyc", ".pyo", ".o", ".obj", ".a", ".lib", ".wasm", ".map", ".lockb",
+    ".xlsx", ".xls", ".docx", ".doc", ".pptx", ".ppt",
+}
+_SCAN_SEMAPHORE = threading.Semaphore(2)
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen[Any]] = set()
 MAX_READ_BYTES = 40 * 1024
 MAX_CMD_OUTPUT_BYTES = 32 * 1024
 MAX_GREP_FILE_BYTES = 1024 * 1024  # 1 MiB per file
+MAX_SCAN_SEC = 15.0
 
 
 def _ensure_utf8_stdio() -> None:
@@ -359,21 +386,53 @@ def tool_find_files(root: Path, args: dict[str, Any]) -> str:
     pat_lower = pattern.lower()
 
     matches: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames if d not in BRIDGE_SKIP_DIRS)
-        for fn in sorted(filenames):
-            full = Path(dirpath) / fn
-            rel = _display_path(root, full)
-            hit = (
-                fnmatch.fnmatch(fn.lower(), pat_lower) or fnmatch.fnmatch(rel.lower(), pat_lower)
-                if has_glob
-                else (pat_lower in rel.lower())
-            )
-            if hit:
-                matches.append(rel)
-                if len(matches) >= max_results:
-                    return "\n".join(matches) + f"\n...（已达上限 {max_results} 条）"
-    return "\n".join(matches) if matches else "未找到匹配的文件。"
+    timed_out = False
+    deadline = time.monotonic() + MAX_SCAN_SEC
+    with _SCAN_SEMAPHORE:
+        stack: list[Path] = [base]
+        while stack and len(matches) < max_results:
+            if time.monotonic() > deadline:
+                timed_out = True
+                break
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            dirs: list[Path] = []
+            files: list[os.DirEntry[str]] = []
+            for ent in entries:
+                try:
+                    is_dir = ent.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    if ent.name not in BRIDGE_SKIP_DIRS:
+                        dirs.append(Path(ent.path))
+                else:
+                    files.append(ent)
+            files.sort(key=lambda e: e.name.lower())
+            for ent in files:
+                full = Path(ent.path)
+                rel = _display_path(root, full)
+                hit = (
+                    fnmatch.fnmatch(ent.name.lower(), pat_lower) or fnmatch.fnmatch(rel.lower(), pat_lower)
+                    if has_glob
+                    else (pat_lower in rel.lower())
+                )
+                if hit:
+                    matches.append(rel)
+                    if len(matches) >= max_results:
+                        return "\n".join(matches) + f"\n...（已达上限 {max_results} 条）"
+            dirs.sort(key=lambda d: d.name.lower(), reverse=True)
+            stack.extend(dirs)
+    if not matches:
+        return "扫描超时（15s），请指定更精确的子目录缩小范围。" if timed_out else "未找到匹配的文件。"
+    out = "\n".join(matches)
+    if timed_out:
+        out += "\n...（已达 15s 扫描保护上限，可指定子目录缩小范围）"
+    return out
 
 
 def tool_grep(root: Path, args: dict[str, Any]) -> str:
@@ -388,15 +447,40 @@ def tool_grep(root: Path, args: dict[str, Any]) -> str:
 
     flags = 0 if case_sensitive else re.IGNORECASE
     rx = re.compile(pattern if use_regex else re.escape(pattern), flags)
+    ascii_needle: bytes | None = None
+    if not use_regex and pattern.isascii():
+        ascii_needle = pattern.encode("ascii") if case_sensitive else pattern.lower().encode("ascii")
 
     hits: list[str] = []
+    timed_out = False
 
-    def search_file(fp: Path) -> bool:
+    def search_file(fp: Path, known_size: int | None = None) -> bool:
         try:
-            if fp.stat().st_size > MAX_GREP_FILE_BYTES:
+            ext = fp.suffix.lower()
+            if ext in BRIDGE_BINARY_EXTS and not glob_filter:
                 return False
-            text, _ = read_text_smart(fp)
+            sz = known_size if known_size is not None else fp.stat().st_size
+            if sz <= 0 or sz > MAX_GREP_FILE_BYTES:
+                return False
+            raw = fp.read_bytes()
+            if b"\x00" in raw[:4096]:
+                return False
+            if ascii_needle is not None:
+                hay = raw if case_sensitive else raw.lower()
+                if ascii_needle not in hay:
+                    return False
+            text = None
+            for enc in ("utf-8-sig", "utf-8", "gb18030"):
+                try:
+                    text = raw.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            if text is None:
+                text = raw.decode("utf-8", errors="replace")
         except Exception:
+            return False
+        if not rx.search(text):
             return False
         rel = _display_path(root, fp)
         for idx, line in enumerate(text.splitlines(), start=1):
@@ -409,28 +493,62 @@ def tool_grep(root: Path, args: dict[str, Any]) -> str:
                     return True
         return False
 
-    if base.is_file():
-        search_file(base)
-    elif base.is_dir():
-        done = False
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = sorted(d for d in dirnames if d not in BRIDGE_SKIP_DIRS)
-            for fn in sorted(filenames):
-                if glob_filter and not fnmatch.fnmatch(fn.lower(), glob_filter):
-                    continue
-                if search_file(Path(dirpath) / fn):
-                    done = True
+    with _SCAN_SEMAPHORE:
+        deadline = time.monotonic() + MAX_SCAN_SEC
+        if base.is_file():
+            search_file(base)
+        elif base.is_dir():
+            stack: list[Path] = [base]
+            done = False
+            while stack and not done:
+                if time.monotonic() > deadline:
+                    timed_out = True
                     break
-            if done:
-                break
-    else:
-        raise FileNotFoundError(f"路径不存在：{args.get('path', '.')}")
+                cur = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        entries = list(it)
+                except OSError:
+                    continue
+                dirs: list[Path] = []
+                files: list[os.DirEntry[str]] = []
+                for ent in entries:
+                    try:
+                        is_dir = ent.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir:
+                        if ent.name not in BRIDGE_SKIP_DIRS:
+                            dirs.append(Path(ent.path))
+                    else:
+                        files.append(ent)
+                files.sort(key=lambda e: e.name.lower())
+                for ent in files:
+                    if time.monotonic() > deadline:
+                        timed_out = True
+                        done = True
+                        break
+                    if glob_filter and not fnmatch.fnmatch(ent.name.lower(), glob_filter):
+                        continue
+                    try:
+                        st_size = ent.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+                    if search_file(Path(ent.path), known_size=st_size):
+                        done = True
+                        break
+                dirs.sort(key=lambda d: d.name.lower(), reverse=True)
+                stack.extend(dirs)
+        else:
+            raise FileNotFoundError(f"路径不存在：{args.get('path', '.')}")
 
     if not hits:
-        return "未找到匹配内容。"
+        return "搜索超时（15s），未在已扫描文件中找到匹配，请指定更精确的子目录缩小范围。" if timed_out else "未找到匹配内容。"
     out = "\n".join(hits)
     if len(hits) >= max_results:
         out += f"\n...（已达上限 {max_results} 条）"
+    elif timed_out:
+        out += "\n...（已达 15s 扫描保护上限，可指定子目录缩小范围）"
     return out
 
 
@@ -514,6 +632,41 @@ def tool_write_file(root: Path, args: dict[str, Any]) -> str:
     return f"已{action} {rel}（{len(content.encode('utf-8'))} 字节）。"
 
 
+def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Terminate a child command AND its entire descendant process tree (prevents orphan 100%-CPU zombies)."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+                **_subprocess_platform_kwargs(True),
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
+
+
+def _cleanup_active_procs() -> None:
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for p in procs:
+        _kill_process_tree(p)
+
+
 def tool_run_command(
     root: Path,
     args: dict[str, Any],
@@ -533,44 +686,51 @@ def tool_run_command(
 
     env = _build_cmd_env(shell_name, shell_exe)
     plat_kw = _subprocess_platform_kwargs()
+    if os.name != "nt":
+        plat_kw["start_new_session"] = True
 
     t0 = time.monotonic()
     if shell_name in ("git-bash", "bash", "sh") and shell_exe:
-        proc = subprocess.run(
-            [shell_exe, "-c", command],
-            shell=False,
-            cwd=str(cwd),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout_sec,
-            **plat_kw,
-        )
+        popen_args: Any = [shell_exe, "-c", command]
+        use_shell = False
     elif shell_name in ("powershell", "pwsh") and shell_exe:
-        proc = subprocess.run(
-            [shell_exe, "-NoProfile", "-Command", command],
-            shell=False,
-            cwd=str(cwd),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout_sec,
-            **plat_kw,
-        )
+        popen_args = [shell_exe, "-NoProfile", "-Command", command]
+        use_shell = False
     else:
-        proc = subprocess.run(
-            command,
-            shell=True,
-            cwd=str(cwd),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout_sec,
-            **plat_kw,
-        )
+        popen_args = command
+        use_shell = True
+
+    proc = subprocess.Popen(
+        popen_args,
+        shell=use_shell,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **plat_kw,
+    )
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
+    try:
+        raw_out, raw_err = proc.communicate(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        raise TimeoutError(f"命令执行超过 {timeout_sec} 秒已强行终止整棵子进程树。")
+    except BaseException:
+        _kill_process_tree(proc)
+        raise
+    finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+
     elapsed = round(time.monotonic() - t0, 2)
-    out_txt = decode_cmd_bytes(proc.stdout)
-    err_txt = decode_cmd_bytes(proc.stderr)
+    out_txt = decode_cmd_bytes(raw_out)
+    err_txt = decode_cmd_bytes(raw_err)
     combined = out_txt
     if err_txt:
         combined = combined + ("\n" if combined and not combined.endswith("\n") else "") + "[stderr]\n" + err_txt
@@ -1148,7 +1308,7 @@ class EmbeddedBridge:
 
         self._http_pool = http_pool or _KeepAlivePool(self.base_url)
         self._owns_pool = http_pool is None
-        self._executor = ThreadPoolExecutor(max_workers=8)
+        self._executor = ThreadPoolExecutor(max_workers=4)
         self._lock = threading.Lock()
         self._acp_id: str = ""
         self._root: Path | None = self.fixed_root
@@ -1482,6 +1642,10 @@ class EmbeddedBridge:
                 )
             except Exception:
                 pass
+        try:
+            _cleanup_active_procs()
+        except Exception:
+            pass
         try:
             self._executor.shutdown(wait=False)
         except Exception:
@@ -1913,6 +2077,129 @@ class RemoteACPClient:
                     backoff = min(3.0, backoff * 1.5)
 
 
+class _StreamChunkCoalescer:
+    """Coalesce rapid consecutive agent_thought_chunk / agent_message_chunk frames over a short window
+    (default 120ms) so ACP desktop UIs (e.g. Alma on Windows) don't re-layout 40+ times/sec, while
+    preserving strict ordering and zero dropped or truncated characters."""
+
+    def __init__(self, emit_fn: Any, interval_sec: float = 0.12, max_chars: int = 4096) -> None:
+        self._emit = emit_fn
+        self._interval = max(0.0, float(interval_sec))
+        self._max_chars = max(256, int(max_chars))
+        self._lock = threading.Lock()
+        self._key: tuple[str, str] | None = None
+        self._template: dict[str, Any] | None = None
+        self._parts: list[str] = []
+        self._char_count = 0
+        self._timer: threading.Timer | None = None
+        self._closed = False
+
+    def _cancel_timer_locked(self) -> None:
+        if self._timer is not None:
+            try:
+                self._timer.cancel()
+            except Exception:
+                pass
+            self._timer = None
+
+    def _pop_merged_locked(self) -> str | None:
+        self._cancel_timer_locked()
+        if not self._parts or self._template is None:
+            self._key = None
+            self._template = None
+            self._parts.clear()
+            self._char_count = 0
+            return None
+        merged_text = "".join(self._parts)
+        frame = dict(self._template)
+        params = dict(frame["params"])
+        upd = dict(params["update"])
+        content = dict(upd["content"])
+        content["text"] = merged_text
+        upd["content"] = content
+        params["update"] = upd
+        frame["params"] = params
+        self._key = None
+        self._template = None
+        self._parts.clear()
+        self._char_count = 0
+        return json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+
+    def flush(self) -> None:
+        with self._lock:
+            payload = self._pop_merged_locked()
+        if payload is not None:
+            self._emit(payload)
+
+    def push(self, raw_json: str) -> None:
+        if self._interval <= 0.0 or (
+            '"agent_thought_chunk"' not in raw_json and '"agent_message_chunk"' not in raw_json
+        ):
+            self.flush()
+            self._emit(raw_json)
+            return
+        try:
+            obj = json.loads(raw_json)
+        except Exception:
+            self.flush()
+            self._emit(raw_json)
+            return
+        if not (isinstance(obj, dict) and obj.get("method") == "session/update" and "id" not in obj):
+            self.flush()
+            self._emit(raw_json)
+            return
+        params = obj.get("params")
+        upd = params.get("update") if isinstance(params, dict) else None
+        utype = upd.get("sessionUpdate") if isinstance(upd, dict) else None
+        content = upd.get("content") if isinstance(upd, dict) else None
+        sid = params.get("sessionId") if isinstance(params, dict) else None
+        if (
+            utype not in ("agent_thought_chunk", "agent_message_chunk")
+            or not isinstance(sid, str)
+            or not isinstance(content, dict)
+            or content.get("type") != "text"
+            or not isinstance(content.get("text"), str)
+        ):
+            self.flush()
+            self._emit(raw_json)
+            return
+
+        delta = content["text"]
+        key = (sid, utype)
+        to_emit: list[str] = []
+        with self._lock:
+            if self._closed:
+                to_emit.append(raw_json)
+            else:
+                if self._key is not None and self._key != key:
+                    prev = self._pop_merged_locked()
+                    if prev is not None:
+                        to_emit.append(prev)
+                if self._key is None:
+                    self._key = key
+                    self._template = obj
+                self._parts.append(delta)
+                self._char_count += len(delta)
+                if self._char_count >= self._max_chars:
+                    cur = self._pop_merged_locked()
+                    if cur is not None:
+                        to_emit.append(cur)
+                elif self._timer is None:
+                    t = threading.Timer(self._interval, self.flush)
+                    t.daemon = True
+                    self._timer = t
+                    t.start()
+        for item in to_emit:
+            self._emit(item)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            payload = self._pop_merged_locked()
+        if payload is not None:
+            self._emit(payload)
+
+
 def run_stdio_proxy(
     client: RemoteACPClient,
     bridge: EmbeddedBridge,
@@ -1934,6 +2221,12 @@ def run_stdio_proxy(
                 sys.stdout.flush()
             except BrokenPipeError:
                 client.stop_event.set()
+
+    try:
+        coalesce_ms = max(0.0, float(os.environ.get("AGY_STREAM_COALESCE_MS", "120")))
+    except ValueError:
+        coalesce_ms = 120.0
+    coalescer = _StreamChunkCoalescer(write_stdout, interval_sec=coalesce_ms / 1000.0)
 
     def send_internal_and_wait(method: str, params: dict[str, Any], timeout: float = 15.0) -> dict[str, Any] | None:
         with state_cond:
@@ -2007,7 +2300,7 @@ def run_stdio_proxy(
                             bases, _, _, _ = _parse_config_options(res.get("configOptions"))
                             with state_cond:
                                 session_base_models[sid] = bases
-        write_stdout(raw_json)
+        coalescer.push(raw_json)
 
     acp_id = client.open()
     sse_thread = threading.Thread(target=client.stream_events, args=(on_rpc,), daemon=True)
@@ -2073,6 +2366,7 @@ def run_stdio_proxy(
     except KeyboardInterrupt:
         pass
     finally:
+        coalescer.close()
         bridge.stop()
         client.close()
         sse_thread.join(timeout=2.0)
