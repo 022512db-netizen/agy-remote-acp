@@ -171,7 +171,12 @@ def read_text_smart(path: Path) -> tuple[str, str]:
     raw = path.read_bytes()
     if b"\x00" in raw[:4096]:
         raise ValueError("该文件看起来是二进制文件，不支持按文本读取。")
-    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeDecodeError:
+            pass
+    for enc in ("utf-8", "gb18030"):
         try:
             return raw.decode(enc), enc
         except UnicodeDecodeError:
@@ -585,6 +590,10 @@ def tool_read_file(root: Path, args: dict[str, Any]) -> str:
     return f"{header}\n{body}"
 
 
+def _normalize_eol(s: str, eol: str) -> str:
+    return s.replace("\r\n", "\n").replace("\r", "\n").replace("\n", eol)
+
+
 def tool_edit_file(root: Path, args: dict[str, Any]) -> str:
     rel_arg = str(args.get("path") or "")
     target = args.get("target")
@@ -599,18 +608,29 @@ def tool_edit_file(root: Path, args: dict[str, Any]) -> str:
     if not fp.is_file():
         raise FileNotFoundError(f"文件不存在：{rel_arg}")
     text, enc = read_text_smart(fp)
-    count = text.count(target)
+    file_eol = "\r\n" if "\r\n" in text else "\n"
+    match_target = target
+    match_replacement = replacement
+    count = text.count(match_target)
+    if count == 0:
+        norm_target = _normalize_eol(target, file_eol)
+        if norm_target != target:
+            count = text.count(norm_target)
+            if count > 0:
+                match_target = norm_target
+                match_replacement = _normalize_eol(replacement, file_eol)
+    elif file_eol == "\r\n" and "\n" in match_replacement and "\r\n" not in match_replacement:
+        match_replacement = _normalize_eol(match_replacement, "\r\n")
     if count == 0:
         raise ValueError("未在文件中找到完全匹配的 `target` 文本，请先读取文件确认上下文和缩进。")
     if count > 1 and not replace_all:
         raise ValueError(f"`target` 在文件中匹配了 {count} 处，请补充更多上下文使其唯一，或传 replace_all=true。")
 
-    new_text = text.replace(target, replacement) if replace_all else text.replace(target, replacement, 1)
-    write_enc = "utf-8" if enc == "utf-8-sig" else enc
-    fp.write_text(new_text, encoding=write_enc)
+    new_text = text.replace(match_target, match_replacement) if replace_all else text.replace(match_target, match_replacement, 1)
+    fp.write_bytes(new_text.encode(enc))
     rel = _display_path(root, fp)
     replaced_n = count if replace_all else 1
-    return f"已修改 {rel}（替换 {replaced_n} 处，总字符数 {len(text)} -> {len(new_text)}）。"
+    return f"已修改 {rel}（替换 {replaced_n} 处，总字符数 {len(text)} -> {len(new_text)}，编码={enc}）。"
 
 
 def tool_write_file(root: Path, args: dict[str, Any]) -> str:
@@ -812,7 +832,7 @@ def tool_alma_task(args: dict[str, Any]) -> str:
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=600) as resp:
+        with opener.open(req, timeout=1800) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:500]

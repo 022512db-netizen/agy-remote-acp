@@ -3954,7 +3954,7 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 tool = str(body.get("tool", "")).strip()
                 targs = body.get("args") if isinstance(body.get("args"), dict) else {}
                 target_machine = str(body.get("machine") or targs.get("machine") or "").strip()
-                timeout_s = max(5.0, min(660.0, float(body.get("timeout", 120.0))))
+                timeout_s = max(5.0, min(1860.0, float(body.get("timeout", 120.0))))
             except Exception:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"}, close=True)
                 return

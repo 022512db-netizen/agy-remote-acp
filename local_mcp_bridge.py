@@ -211,7 +211,7 @@ def call_local_bridge(tool: str, args: dict[str, Any]) -> tuple[bool, str]:
         return call_local_status()
     timeout_s = 120.0
     if tool == "workpc_alma_task":
-        timeout_s = 610.0
+        timeout_s = 1810.0
     elif tool == "workpc_run_command":
         try:
             timeout_s = min(310.0, max(15.0, float(args.get("timeout_sec", 60)) + 15.0))

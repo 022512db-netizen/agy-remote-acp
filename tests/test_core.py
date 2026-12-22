@@ -1761,6 +1761,63 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
             httpd.server_close()
             srv.TOKEN = old_tok
 
+    def test_edit_file_preserves_bom_crlf_and_plain_utf8(self) -> None:
+        """Regression guard: Windows UTF-8-BOM + CRLF files must not lose BOM, emit \\r\\r\\n, or fail LF targets."""
+        import tempfile
+        from pathlib import Path
+        import work_acp
+        import work_bridge
+
+        for mod in (work_acp, work_bridge):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                # 1. UTF-8 with BOM + CRLF edited with LF target/replacement
+                bom_crlf = root / "App.vue"
+                bom_crlf.write_bytes(b"\xef\xbb\xbfline1\r\nline2\r\nline3\r\n")
+                out = mod.tool_edit_file(
+                    root,
+                    {"path": "App.vue", "target": "line1\nline2", "replacement": "line1\nline2_fixed\nline2b"},
+                )
+                self.assertIn("utf-8-sig", out)
+                raw = bom_crlf.read_bytes()
+                self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), f"{mod.__name__} stripped BOM")
+                self.assertNotIn(b"\r\r\n", raw, f"{mod.__name__} produced double CR (\\r\\r\\n)")
+                self.assertEqual(raw, b"\xef\xbb\xbfline1\r\nline2_fixed\r\nline2b\r\nline3\r\n")
+
+                # 2. Plain UTF-8 (no BOM) + LF must stay without BOM and LF-only
+                plain_lf = root / "plain.java"
+                plain_lf.write_bytes(b"int a = 1;\nint b = 2;\n")
+                out2 = mod.tool_edit_file(
+                    root,
+                    {"path": "plain.java", "target": "int a = 1;\r\nint b = 2;", "replacement": "int a = 10;\nint b = 20;"},
+                )
+                self.assertIn("encoding=utf-8" if "encoding=" in out2 else "编码=utf-8", out2)
+                raw2 = plain_lf.read_bytes()
+                self.assertFalse(raw2.startswith(b"\xef\xbb\xbf"), f"{mod.__name__} injected unexpected BOM")
+                self.assertNotIn(b"\r", raw2, f"{mod.__name__} injected unexpected CR into LF file")
+                self.assertEqual(raw2, b"int a = 10;\nint b = 20;\n")
+
+                # 3. Single-line target hit on CRLF file with multi-line LF replacement keeps CRLF
+                single_crlf = root / "Single.vue"
+                single_crlf.write_bytes(b"\xef\xbb\xbfconst x = 1;\r\nconst y = 2;\r\n")
+                mod.tool_edit_file(
+                    root,
+                    {"path": "Single.vue", "target": "const x = 1;", "replacement": "const x = 1;\nconst z = 3;"},
+                )
+                raw3 = single_crlf.read_bytes()
+                self.assertEqual(raw3, b"\xef\xbb\xbfconst x = 1;\r\nconst z = 3;\r\nconst y = 2;\r\n")
+
+    def test_alma_task_timeout_supports_long_running_subagents(self) -> None:
+        """Regression guard: synchronous workpc_alma_task timeouts must exceed 10 minutes across client, MCP, and server."""
+        from pathlib import Path
+        repo_dir = Path(srv.__file__).resolve().parent
+        work_acp_src = (repo_dir / "work_acp.py").read_text(encoding="utf-8")
+        local_mcp_src = (repo_dir / "local_mcp_bridge.py").read_text(encoding="utf-8")
+        server_src = (repo_dir / "server.py").read_text(encoding="utf-8")
+        self.assertIn("opener.open(req, timeout=1800)", work_acp_src)
+        self.assertIn("timeout_s = 1810.0", local_mcp_src)
+        self.assertIn("min(1860.0,", server_src)
+
 
 if __name__ == "__main__":
     unittest.main()
