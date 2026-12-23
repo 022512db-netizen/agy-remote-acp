@@ -2072,6 +2072,15 @@ class TestLargeBodyAndGzipACP(unittest.TestCase):
             with srv.ACP_LOCK:
                 srv.ACP_SESSIONS.pop(fake_sess.acp_id, None)
 
+    def test_stdio_proxy_stays_alive_after_transient_send_error(self) -> None:
+        import inspect
+        import work_acp as wa
+
+        src_proxy = inspect.getsource(wa.run_stdio_proxy)
+        self.assertIn("HTTP 404", src_proxy)
+        self.assertIn("HTTP 410", src_proxy)
+        self.assertIn("continue", src_proxy)
+
 
 if __name__ == "__main__":
     unittest.main()

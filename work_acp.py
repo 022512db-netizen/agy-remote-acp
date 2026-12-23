@@ -2552,7 +2552,10 @@ def run_stdio_proxy(
                 else:
                     sys.stderr.write(f"[work_acp] 发送失败：{exc}\n")
                     sys.stderr.flush()
-                break
+                err_s = str(exc)
+                if client.stop_event.is_set() or "HTTP 404" in err_s or "HTTP 410" in err_s:
+                    break
+                continue
     except KeyboardInterrupt:
         pass
     finally:
