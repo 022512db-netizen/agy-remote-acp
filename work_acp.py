@@ -34,6 +34,7 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import fnmatch
+import gzip
 import hashlib
 import http.client
 import io
@@ -2164,14 +2165,22 @@ class RemoteACPClient:
         if not self.acp_id:
             raise RuntimeError("ACP session not opened")
         payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        extra_headers: dict[str, str] = {"Content-Type": "application/json"}
+        body = payload
+        if len(payload) >= 65536:
+            compressed = gzip.compress(payload, compresslevel=6)
+            if len(compressed) < len(payload):
+                body = compressed
+                extra_headers["Content-Encoding"] = "gzip"
         req = urllib.request.Request(
             f"{self.base_url}/api/acp/sessions/{self.acp_id}/send",
-            data=payload,
-            headers=self._headers({"Content-Type": "application/json"}),
+            data=body,
+            headers=self._headers(extra_headers),
             method="POST",
         )
+        timeout = max(8.0, min(60.0, 8.0 + len(body) / (256 * 1024)))
         try:
-            self._urlopen_retry(req, timeout=8.0, attempts=3)
+            self._urlopen_retry(req, timeout=timeout, attempts=3)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:300]
             raise RuntimeError(f"发送 ACP 消息失败（HTTP {exc.code}）：{detail}") from exc

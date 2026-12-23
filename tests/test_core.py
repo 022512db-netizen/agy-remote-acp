@@ -1977,5 +1977,101 @@ class TestEmbeddedAutoBridge(unittest.TestCase):
             httpd.server_close()
 
 
+class TestLargeBodyAndGzipACP(unittest.TestCase):
+    def test_default_max_body_and_gzip_roundtrip_and_bomb_guard(self) -> None:
+        import gzip
+        import threading
+        import urllib.error
+        import urllib.request
+        import work_acp as wa
+
+        self.assertGreaterEqual(
+            srv.MAX_BODY_BYTES,
+            32 * 1024 * 1024,
+            "MAX_BODY_BYTES must support multi-MB long-thread ACP resume payloads (>=32 MiB)",
+        )
+
+        old_tok = srv.TOKEN
+        srv.TOKEN = "test-large-body-token-123456"
+        received: list[dict] = []
+
+        class _FakeACPSess:
+            acp_id = "abcdef1234567890"
+            closed = False
+            def send_rpc(self, msg: dict) -> tuple[bool, str]:
+                received.append(msg)
+                return True, ""
+
+        fake_sess = _FakeACPSess()
+        with srv.ACP_LOCK:
+            srv.ACP_SESSIONS[fake_sess.acp_id] = fake_sess
+
+        httpd = srv.ReusableThreadingHTTPServer(("127.0.0.1", 0), srv.RemoteACPHandler)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{port}/api/acp/sessions/{fake_sess.acp_id}/send"
+            big_text = "历史上下文数据-" * 200000  # ~3.6 MiB UTF-8 (> old 2 MiB limit)
+            big_msg = {"jsonrpc": "2.0", "id": 1, "method": "session/prompt", "params": {"text": big_text}}
+
+            # 1. Plaintext >3 MiB succeeds without HTTP 413
+            raw_plain = json.dumps(big_msg, ensure_ascii=False).encode("utf-8")
+            self.assertGreater(len(raw_plain), 3 * 1024 * 1024)
+            req1 = urllib.request.Request(
+                url,
+                data=raw_plain,
+                headers={"Authorization": f"Bearer {srv.TOKEN}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req1, timeout=10) as r1:
+                self.assertEqual(r1.status, 200)
+            self.assertEqual(received[-1]["params"]["text"], big_text)
+
+            # 2. RemoteACPClient.send auto-gzips large payload and succeeds
+            client = wa.RemoteACPClient(f"http://127.0.0.1:{port}", srv.TOKEN)
+            client.acp_id = fake_sess.acp_id
+            orig_retry = client._urlopen_retry
+            seen_headers: list[tuple[str, float, int]] = []
+
+            def _spy_retry(req, timeout=8.0, attempts=3):
+                seen_headers.append((req.get_header("Content-encoding") or "", timeout, len(req.data or b"")))
+                return orig_retry(req, timeout=timeout, attempts=attempts)
+
+            client._urlopen_retry = _spy_retry  # type: ignore[method-assign]
+            client.send(big_msg)
+            self.assertEqual(seen_headers[-1][0], "gzip")
+            self.assertLess(seen_headers[-1][2], len(raw_plain) // 10)
+            self.assertEqual(received[-1]["params"]["text"], big_text)
+
+            # 3. Gzip bomb exceeding MAX_BODY_BYTES is rejected with HTTP 413
+            old_max = srv.MAX_BODY_BYTES
+            try:
+                srv.MAX_BODY_BYTES = 128 * 1024
+                gz_bomb = gzip.compress(b'{"x":"' + b"A" * (256 * 1024) + b'"}')
+                self.assertLess(len(gz_bomb), srv.MAX_BODY_BYTES)
+                req3 = urllib.request.Request(
+                    url,
+                    data=gz_bomb,
+                    headers={
+                        "Authorization": f"Bearer {srv.TOKEN}",
+                        "Content-Type": "application/json",
+                        "Content-Encoding": "gzip",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req3, timeout=10)
+                self.assertEqual(ctx.exception.code, 413)
+            finally:
+                srv.MAX_BODY_BYTES = old_max
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            srv.TOKEN = old_tok
+            with srv.ACP_LOCK:
+                srv.ACP_SESSIONS.pop(fake_sess.acp_id, None)
+
+
 if __name__ == "__main__":
     unittest.main()

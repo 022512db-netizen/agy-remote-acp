@@ -7,9 +7,11 @@ read-only Magpie usage mirroring, and optional Work-PC reverse code bridge. Zero
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 import re
@@ -129,7 +131,7 @@ WORKPC_SCHEMA_CHEATSHEET = (
     "(waits for or reads the status/output of a background Alma subagent launched by `workpc_alma_task`; timeout in ms, max 600000; set `block=false` for an instant snapshot)\n"
     "Batch independent `workpc_*` calls in parallel in one turn or combine readonly checks into a single shell command to cut round-trips.\n"
 )
-MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_BODY_BYTES = max(2 * 1024 * 1024, int(os.environ.get("AGY_MAX_BODY_BYTES", str(64 * 1024 * 1024))))  # default 64 MiB
 JOB_RETENTION_DAYS = max(1, int(os.environ.get("AGY_JOB_RETENTION_DAYS", "14")))
 JOB_RETENTION_SEC = JOB_RETENTION_DAYS * 86400
 MAX_STORED_JOBS = max(50, int(os.environ.get("AGY_MAX_STORED_JOBS", "200")))
@@ -3799,17 +3801,33 @@ class RemoteACPHandler(BaseHTTPRequestHandler):
                 crlf = self.rfile.read(2)
                 if crlf not in (b"\r\n", b"\n\r", b"\n"):
                     return None, HTTPStatus.BAD_REQUEST, "Malformed chunk terminator"
-            return bytes(buf), HTTPStatus.OK, ""
+            raw = bytes(buf)
+        else:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return None, HTTPStatus.BAD_REQUEST, "Invalid Content-Length"
+            if length <= 0:
+                return None, HTTPStatus.BAD_REQUEST, "Empty body"
+            if length > MAX_BODY_BYTES:
+                return None, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Body too large"
+            raw = self.rfile.read(length)
 
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            return None, HTTPStatus.BAD_REQUEST, "Invalid Content-Length"
-        if length <= 0:
-            return None, HTTPStatus.BAD_REQUEST, "Empty body"
-        if length > MAX_BODY_BYTES:
-            return None, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Body too large"
-        raw = self.rfile.read(length)
+        ce = self.headers.get("Content-Encoding", "").lower()
+        if "gzip" in [x.strip() for x in ce.split(",") if x.strip()]:
+            out = bytearray()
+            try:
+                with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+                    while True:
+                        chunk = gz.read(65536)
+                        if not chunk:
+                            break
+                        if len(out) + len(chunk) > MAX_BODY_BYTES:
+                            return None, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Body too large"
+                        out.extend(chunk)
+            except Exception:
+                return None, HTTPStatus.BAD_REQUEST, "Invalid gzip body"
+            raw = bytes(out)
         return raw, HTTPStatus.OK, ""
 
     def do_POST(self) -> None:
